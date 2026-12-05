@@ -30,8 +30,9 @@ packages yet.
 - **Directory tree** with recursive or individual selection of any number of
   folders, plus automatic detection of USB drives and other removable media.
 - **Fullscreen viewer** for images and videos, with zoom and pan.
-- **Metadata** (optional, via [ExifTool](https://exiftool.org/)): capture
-  time, and user tags you can edit, assign, and filter by.
+- **Metadata** via [lexiftool](https://github.com/blitzview-org/lexiftool)
+  (ExifTool as an in-process library): capture time, and user tags you can
+  edit, assign, and filter by.
 - **Video thumbnails** extracted with [FFmpeg](https://ffmpeg.org/).
 - Live sync: the view follows changes on disk while it is open.
 
@@ -39,7 +40,10 @@ packages yet.
 
 Requirements: **[Qt 6](https://doc.qt.io/qt-6/)** (Core, Gui, Widgets, Multimedia,
 MultimediaWidgets, OpenGLWidgets, Concurrent — plus DBus on Linux),
-**[FFmpeg](https://ffmpeg.org/)** development headers,
+**[FFmpeg](https://ffmpeg.org/)** development headers, the
+**[lexiftool](https://github.com/blitzview-org/lexiftool) C API** (an unpacked
+`lexiftool-capi-<platform>-*.zip` release passed as `-DLEXIFTOOL_ROOT=<dir>`,
+or a system package providing `lexiftool.pc`),
 **[CMake](https://cmake.org/) ≥ 3.19**, and a C++17 compiler.
 
 ```sh
@@ -48,11 +52,17 @@ cd blitzview
 make release
 ```
 
-This configures and builds `build/release/blitzview`. Plain CMake works just as
-well — `build/` holds one subdirectory per build type, so give it its own:
+This configures and builds `build/release/blitzview` against the system
+lexiftool package (pkg-config `lexiftool`). Without one, run
+`make lexiftool-linux` once — it downloads the pinned C API release into
+`downloads/`, which the build then picks up — or point the build at an
+unpacked lexiftool C API release:
+`make release LEXIFTOOL_ROOT=/path/to/lexiftool-capi`. Plain CMake works just
+as well — `build/` holds one subdirectory per build type, so give it its own:
 
 ```sh
-cmake -B build/release -DCMAKE_BUILD_TYPE=Release && cmake --build build/release
+cmake -B build/release -DCMAKE_BUILD_TYPE=Release -DLEXIFTOOL_ROOT=/path/to/lexiftool-capi \
+    && cmake --build build/release
 ```
 
 To install system-wide on Linux (binary, desktop entry and icons):
@@ -66,12 +76,12 @@ See the `Makefile` for the other targets — `make build` for a Debug build in
 `make macos-portable` for the self-contained portable packages. The
 Linux/Windows targets cross-build inside a container and therefore need
 **[podman](https://podman.io/)** plus a one-time `make build-image`; the macOS
-target instead requires running natively on a Mac.
+target instead requires running natively on a Mac. The portable targets
+download the lexiftool C API release pinned in `docker/lexiftool.env` into
+`downloads/` on first use (`curl` + `unzip`); after that they build offline.
 
-Runtime dependencies (both optional):
+Runtime dependencies (optional):
 
-- [ExifTool](https://exiftool.org/) for capture time and tags. Without it,
-  BlitzView runs normally and only the metadata features are unavailable.
 - [KImageFormats](https://invent.kde.org/frameworks/kimageformats) for
   additional image format plugins. The portable BlitzView packages already 
   bundle the subset of those plugins that needs no extra codec libraries.
@@ -89,7 +99,12 @@ This program is distributed in the hope that it will be useful, but WITHOUT ANY
 WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
 PARTICULAR PURPOSE.
 
-BlitzView links dynamically against Qt (LGPL v3) and FFmpeg (LGPL v2.1). The
-license texts of every bundled third-party component, together with the
-corresponding source offers, are in [`./licenses/`](licenses/) and ship inside
-the portable packages.
+BlitzView links dynamically against Qt (LGPL v3) and FFmpeg (LGPL v2.1), and
+statically against [lexiftool](https://github.com/blitzview-org/lexiftool),
+a port of Phil Harvey's [ExifTool](https://exiftool.org/) by Oliver Schmidt
+(Artistic License 1.0 OR GPL-1.0-or-later, the Perl license; used here under
+the GPL). The license texts of every bundled third-party component, together
+with the corresponding source offers, are in [`./licenses/`](licenses/) and
+ship inside the portable packages; lexiftool's own texts (its `LICENSE`,
+`LICENSE-THIRD-PARTY` and the notices of the components embedded in the
+library) are taken from the lexiftool release zip at packaging time.

@@ -22,6 +22,7 @@ identity = $(shell cat $(1)/generated/identity.txt 2>/dev/null || echo Unknown)
 
 .PHONY: help build release install uninstall deinstall clean \
         build-image build-image-force \
+        lexiftool-linux lexiftool-windows lexiftool-macos lexiftool-clean \
         windows windows-deploy windows-portable windows-clean \
         linux linux-deploy linux-portable linux-clean \
         macos macos-deploy macos-portable macos-clean \
@@ -35,8 +36,19 @@ help: ## List available targets
 BUILD_TYPE ?= Debug
 DEV_DIR    := build/$(shell echo $(BUILD_TYPE) | tr A-Z a-z)
 
+# The lexiftool C API dependency (cmake/LexiftoolTarget.cmake). Dev builds use
+# the system installation (pkg-config `lexiftool`, e.g. the lexiftool-git
+# package) when there is one; without it they fall back to the Linux zip that
+# `make lexiftool-linux` fetches. An unpacked release zip or a local embedded
+# build can be forced with
+#   make build LEXIFTOOL_ROOT=/path/to/lexiftool-capi/embedded
+# The portable targets below always link the pinned static zip. The value is
+# always passed explicitly (empty = pkg-config), so a path cached by an earlier
+# configure (e.g. a local build that has since been removed) cannot linger.
+LEXIFTOOL_ROOT ?= $(if $(shell pkg-config --exists lexiftool 2>/dev/null && echo y),,$(if $(wildcard $(LEXIFTOOL_DOWNLOADS)/lexiftool-capi-linux/lib/liblexiftool.a),$(CURDIR)/$(LEXIFTOOL_DOWNLOADS)/lexiftool-capi-linux))
+
 build: ## Configure ./build/$(TYPE) and compile BlitzView (TYPE=Debug default)
-	cmake -B $(DEV_DIR) -DCMAKE_BUILD_TYPE=$(BUILD_TYPE)
+	cmake -B $(DEV_DIR) -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) -DLEXIFTOOL_ROOT=$(LEXIFTOOL_ROOT)
 	cmake --build $(DEV_DIR) --parallel
 
 release: ## Same as 'make build' with TYPE=Release (asserts off, fast)
@@ -73,6 +85,30 @@ build-image-force: ## Rebuild the builder image unconditionally (after changing 
 	$(PODMAN) build -f docker/Dockerfile -t $(BUILD_IMAGE) .
 
 # ---------------------------------------------------------------------------
+# lexiftool C API — the metadata library, linked statically on every
+# platform (cmake/LexiftoolTarget.cmake). The portable builds take it from
+# the release zip pinned in docker/lexiftool.env, fetched on the HOST by
+# docker/fetch-lexiftool.sh into downloads/ (gitignored, survives *-clean,
+# so a clean rebuild stays offline) and handed to the container / the macOS
+# build as LEXIFTOOL_ROOT. The fetch is a no-op while the pinned release is
+# already there; LEXIFTOOL_REFRESH=1 forces a new download (that is how a
+# rolling pre-release pin such as latest-dev is advanced locally).
+# ---------------------------------------------------------------------------
+LEXIFTOOL_DOWNLOADS := downloads
+
+lexiftool-linux: ## Fetch the pinned lexiftool C API zip for the Linux portable build
+	@sh docker/fetch-lexiftool.sh linux $(LEXIFTOOL_DOWNLOADS)/lexiftool-capi-linux
+
+lexiftool-windows: ## Fetch the pinned lexiftool C API zip for the Windows portable build
+	@sh docker/fetch-lexiftool.sh windows $(LEXIFTOOL_DOWNLOADS)/lexiftool-capi-windows
+
+lexiftool-macos: ## Fetch the pinned lexiftool C API zip for the macOS portable build
+	@sh docker/fetch-lexiftool.sh macos $(LEXIFTOOL_DOWNLOADS)/lexiftool-capi-macos
+
+lexiftool-clean: ## Remove the fetched lexiftool C API zips (downloads/lexiftool-capi-*)
+	rm -rf $(LEXIFTOOL_DOWNLOADS)/lexiftool-capi-*
+
+# ---------------------------------------------------------------------------
 # Windows build (cross-compile via MinGW, see winbuild/ and cmake/toolchain-mingw.cmake)
 # ---------------------------------------------------------------------------
 WIN_TYPE    ?= Release
@@ -84,7 +120,7 @@ WIN_DIST    := dist/windows
 # dirty state and build time. cmake/GenerateBuildInfo.cmake is the single
 # generation script for both platforms.
 
-windows: build-image $(WIN_DIR)/icon.ico ## Cross-build blitzview.exe into ./build/windows
+windows: build-image lexiftool-windows $(WIN_DIR)/icon.ico ## Cross-build blitzview.exe into ./build/windows
 	@if [ -f $(WIN_DIR)/CMakeCache.txt ] && \
 	    [ "$$(stat -c '%u' $(WIN_DIR)/CMakeCache.txt)" != "$$(id -u)" ]; then \
 	    echo "$(WIN_DIR) owned by a different user, removing it ..."; \
@@ -99,6 +135,7 @@ windows: build-image $(WIN_DIR)/icon.ico ## Cross-build blitzview.exe into ./bui
 	    -e PROJECT=/project \
 	    -e BUILD_DIR=/project/$(WIN_DIR) \
 	    -e BUILD_TYPE=$(WIN_TYPE) \
+	    -e LEXIFTOOL_ROOT=/project/$(LEXIFTOOL_DOWNLOADS)/lexiftool-capi-windows \
 	    $(BUILD_IMAGE) sh /project/winbuild/build.sh
 
 # The launcher's Explorer icon. Generated from the app icon rather than
@@ -120,6 +157,7 @@ windows-deploy: windows ## Bundle Qt DLLs + plugins into build/windows/BlitzView
 	    -v "$$(pwd):/project:rw,z" \
 	    -e PROJECT=/project \
 	    -e BUILD_DIR=/project/$(WIN_DIR) \
+	    -e LEXIFTOOL_ROOT=/project/$(LEXIFTOOL_DOWNLOADS)/lexiftool-capi-windows \
 	    $(BUILD_IMAGE) sh /project/winbuild/deploy.sh
 
 windows-portable: windows-deploy ## Zip the portable package into dist/windows/
@@ -140,7 +178,7 @@ LINUX_TYPE  ?= Release
 LINUX_DIR   := build/linux
 LINUX_DIST  := dist/linux
 
-linux: build-image ## Build blitzview into ./build/linux
+linux: build-image lexiftool-linux ## Build blitzview into ./build/linux
 	@if [ -f $(LINUX_DIR)/CMakeCache.txt ] && \
 	    [ "$$(stat -c '%u' $(LINUX_DIR)/CMakeCache.txt)" != "$$(id -u)" ]; then \
 	    echo "$(LINUX_DIR) owned by a different user, removing it ..."; \
@@ -155,6 +193,7 @@ linux: build-image ## Build blitzview into ./build/linux
 	    -e PROJECT=/project \
 	    -e BUILD_DIR=/project/$(LINUX_DIR) \
 	    -e BUILD_TYPE=$(LINUX_TYPE) \
+	    -e LEXIFTOOL_ROOT=/project/$(LEXIFTOOL_DOWNLOADS)/lexiftool-capi-linux \
 	    $(BUILD_IMAGE) sh /project/linuxbuild/build.sh
 
 linux-deploy: linux ## Bundle Qt + FFmpeg libs + plugins into build/linux/BlitzView
@@ -162,6 +201,7 @@ linux-deploy: linux ## Bundle Qt + FFmpeg libs + plugins into build/linux/BlitzV
 	    -v "$$(pwd):/project:rw,z" \
 	    -e PROJECT=/project \
 	    -e BUILD_DIR=/project/$(LINUX_DIR) \
+	    -e LEXIFTOOL_ROOT=/project/$(LEXIFTOOL_DOWNLOADS)/lexiftool-capi-linux \
 	    $(BUILD_IMAGE) sh /project/linuxbuild/deploy.sh
 
 linux-portable: linux-deploy ## Tar.gz the portable package into dist/linux/
@@ -192,8 +232,9 @@ MACOS_DIR       := build/macos
 MACOS_DIST      := dist/macos
 QT_MACOS_PREFIX ?=
 
-macos: $(MACOS_DIR)/BlitzView.icns ## Build BlitzView.app into ./build/macos (native macOS host; set QT_MACOS_PREFIX)
+macos: lexiftool-macos $(MACOS_DIR)/BlitzView.icns ## Build BlitzView.app into ./build/macos (native macOS host; set QT_MACOS_PREFIX)
 	@BUILD_DIR=$(CURDIR)/$(MACOS_DIR) BUILD_TYPE=$(MACOS_TYPE) QT_MACOS_PREFIX=$(QT_MACOS_PREFIX) \
+	    LEXIFTOOL_ROOT=$(CURDIR)/$(LEXIFTOOL_DOWNLOADS)/lexiftool-capi-macos \
 	    sh macbuild/build.sh
 
 # Must be named BlitzView.icns, not e.g. icon.icns: CMake's MACOSX_PACKAGE_LOCATION
@@ -222,6 +263,7 @@ $(MACOS_DIR):
 
 macos-deploy: macos ## Bundle Qt frameworks + FFmpeg dylibs + licenses into build/macos/BlitzView/
 	@BUILD_DIR=$(CURDIR)/$(MACOS_DIR) QT_MACOS_PREFIX=$(QT_MACOS_PREFIX) \
+	    LEXIFTOOL_ROOT=$(CURDIR)/$(LEXIFTOOL_DOWNLOADS)/lexiftool-capi-macos \
 	    sh macbuild/deploy.sh
 
 # Same two-level idea as Windows/Linux: BlitzView/ contains BlitzView.app

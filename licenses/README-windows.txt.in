@@ -33,6 +33,19 @@ full text):
                      Provides the image format plugins Qt itself does not
                      ship (XCF, PSD, TGA, QOI, DDS, HDR, PCX, ...).
                      Source: https://download.kde.org/stable/frameworks/
+  lexiftool @LEXIFTOOL_VERSION@
+                  — Artistic License 1.0 (Perl) OR GNU GPL v1 or later;
+                     used in BlitzView under the GPL (version 3, see
+                     BlitzView/GPL-3.0.txt, via the GPL's "or any later
+                     version" clause)  lexiftool/LICENSE
+                     A port of ExifTool (Copyright 2003-2026 Phil Harvey) to
+                     Lua and C by Oliver Schmidt, linked statically into the
+                     BlitzView executable. ExifTool's own notice and those of
+                     the components embedded in the library (Lua, PCRE2, zlib,
+                     Brotli, XZ Utils, bzip2, Zstandard, ...) are in
+                     lexiftool/LICENSE-THIRD-PARTY and lexiftool/licenses/.
+                     Source: https://github.com/blitzview-org/lexiftool
+                     (ExifTool: https://exiftool.org/)
   MinGW/GCC runtime (libstdc++.dll, libgcc_s_seh.dll)
                      — GNU GPL v3 + GCC Runtime Library Exception 3.1
                      mingw-runtime/GCC-RUNTIME-LIBRARY-EXCEPTION-3.1.txt

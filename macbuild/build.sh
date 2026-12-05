@@ -16,10 +16,27 @@ BUILD_DIR=${BUILD_DIR:-$PROJECT/build/macos}
 BUILD_TYPE=${BUILD_TYPE:-Release}
 QT_MACOS_PREFIX=${QT_MACOS_PREFIX:?"set QT_MACOS_PREFIX to the aqtinstall Qt macOS prefix (e.g. \$HOME/Qt/6.8.3/macos)"}
 FFMPEG_INCLUDE_DIR=${FFMPEG_INCLUDE_DIR:-$BUILD_DIR/ffmpeg-include}
+LEXIFTOOL_ROOT=${LEXIFTOOL_ROOT:-$PROJECT/downloads/lexiftool-capi-macos}
 
 mkdir -p "$BUILD_DIR"
 
 "$PROJECT/macbuild/fetch-ffmpeg-headers.sh" "$FFMPEG_INCLUDE_DIR"
+
+# ---------------------------------------------------------------------------
+# lexiftool C API -- the metadata library, linked statically. Same pinned
+# release as the Linux/Windows builds (docker/lexiftool.env), fetched by the
+# same script; the macOS zip's lib/liblexiftool.a is already a universal
+# (x86_64 + arm64) archive, so it links straight into the universal2 app.
+# Idempotent: a no-op when the pinned release is already unpacked there.
+# ---------------------------------------------------------------------------
+sh "$PROJECT/docker/fetch-lexiftool.sh" macos "$LEXIFTOOL_ROOT"
+
+echo "--- lexiftool static archive architectures:"
+lipo -archs "$LEXIFTOOL_ROOT/lib/liblexiftool.a"
+case " $(lipo -archs "$LEXIFTOOL_ROOT/lib/liblexiftool.a") " in
+    *' x86_64 '*) case " $(lipo -archs "$LEXIFTOOL_ROOT/lib/liblexiftool.a") " in *' arm64 '*) : ;; *) echo "ERROR: liblexiftool.a lacks the arm64 slice" >&2; exit 1 ;; esac ;;
+    *) echo "ERROR: liblexiftool.a lacks the x86_64 slice" >&2; exit 1 ;;
+esac
 
 # ---------------------------------------------------------------------------
 # kimageformats — the image format plugins Qt does not ship (XCF, PSD, TGA,
@@ -138,7 +155,8 @@ cmake \
     -DCMAKE_OSX_ARCHITECTURES="x86_64;arm64" \
     -DCMAKE_PREFIX_PATH="$QT_MACOS_PREFIX" \
     -DFFMPEG_INCLUDE_DIR="$FFMPEG_INCLUDE_DIR" \
-    -DFFMPEG_LIB_DIR="$QT_MACOS_PREFIX/lib"
+    -DFFMPEG_LIB_DIR="$QT_MACOS_PREFIX/lib" \
+    -DLEXIFTOOL_ROOT="$LEXIFTOOL_ROOT"
 
 echo "--- building:"
 cmake --build "$BUILD_DIR" --parallel
@@ -163,5 +181,13 @@ echo "--- linked FFmpeg libraries:"
 otool -L "$EXE" | grep -E 'libav|libsw' || true
 echo "--- linked Qt frameworks:"
 otool -L "$EXE" | grep -i Qt || true
+
+# lexiftool is linked statically: a liblexiftool dylib here would mean the
+# link picked the dylib that sits next to the archive in the zip.
+if otool -L "$EXE" | grep -q lexiftool; then
+    echo "ERROR: BlitzView links liblexiftool.dylib -- lexiftool must be linked statically" >&2
+    exit 1
+fi
+echo "--- lexiftool: linked statically ($(sed -n 2p "$LEXIFTOOL_ROOT/.release" 2>/dev/null || echo "$LEXIFTOOL_ROOT"))"
 
 echo "BUILD OK: $APP"

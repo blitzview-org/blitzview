@@ -16,6 +16,18 @@ BUILD_TYPE=${BUILD_TYPE:-Release}
 QT_PREFIX_WIN="/opt/qt/$QT_VERSION/mingw_64"
 QT_PREFIX_HOST="/opt/qt/$QT_VERSION/gcc_64"
 
+# The lexiftool C API, fetched on the host by docker/fetch-lexiftool.sh
+# (Makefile target lexiftool-windows) from the release pinned in
+# docker/lexiftool.env. Linked statically: lib/liblexiftool.a is the MinGW
+# archive, and cmake/LexiftoolTarget.cmake adds the LEXIFTOOL_STATIC define
+# its header needs. The zip's lexiftool.dll / lexiftool.lib are for MSVC
+# users and are not shipped.
+LEXIFTOOL_ROOT=${LEXIFTOOL_ROOT:-$PROJECT/downloads/lexiftool-capi-windows}
+[ -f "$LEXIFTOOL_ROOT/lib/liblexiftool.a" ] || {
+    echo "ERROR: no lexiftool C API at $LEXIFTOOL_ROOT -- run 'make lexiftool-windows' (docker/fetch-lexiftool.sh)" >&2
+    exit 1
+}
+
 # ---------------------------------------------------------------------------
 # Configure. FFMPEG_ROOT points at the headers from deps.sh plus the import
 # libraries generated from Qt's own FFmpeg DLLs by importlibs.sh.
@@ -39,6 +51,7 @@ cmake \
     -DQT_HOST_PATH="$QT_PREFIX_HOST" \
     -DFFMPEG_INCLUDE_DIR="/opt/ffmpeg/include" \
     -DFFMPEG_LIB_DIR="/opt/ffmpeg/lib" \
+    -DLEXIFTOOL_ROOT="$LEXIFTOOL_ROOT" \
     -DBV_USE_PREGENERATED_BUILDINFO=ON
 
 # ---------------------------------------------------------------------------
@@ -56,5 +69,13 @@ EXE="$BUILD_DIR/blitzview.exe"
 test -f "$EXE"
 echo "--- imported DLLs:"
 x86_64-w64-mingw32-objdump -p "$EXE" | grep 'DLL Name' | sort
+
+# lexiftool is linked statically: a lexiftool.dll import here would mean the
+# link picked the import library (liblexiftool.dll.a) instead of the archive.
+if x86_64-w64-mingw32-objdump -p "$EXE" | grep -qi 'DLL Name: lexiftool'; then
+    echo "ERROR: blitzview.exe imports lexiftool.dll -- lexiftool must be linked statically" >&2
+    exit 1
+fi
+echo "--- lexiftool: linked statically ($(sed -n 2p "$LEXIFTOOL_ROOT/.release" 2>/dev/null || echo "$LEXIFTOOL_ROOT"))"
 
 echo "BUILD OK: $EXE"

@@ -18,6 +18,8 @@ set -eu
 PROJECT=${PROJECT:-$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)}
 BUILD_DIR=${BUILD_DIR:-$PROJECT/build/macos}
 QT_MACOS_PREFIX=${QT_MACOS_PREFIX:?"set QT_MACOS_PREFIX to the aqtinstall Qt macOS prefix"}
+# The unpacked lexiftool C API zip (see build.sh); its license texts ship.
+LEXIFTOOL_ROOT=${LEXIFTOOL_ROOT:-$PROJECT/downloads/lexiftool-capi-macos}
 
 # KF_VERSION for the license README. Read from the same pinned file the
 # Linux/Windows builder image uses, so the version is maintained in one place.
@@ -159,10 +161,15 @@ FFMPEG_LIBS=$(ls "$FRAMEWORKS_DIR"/libav*.*.*.*.dylib "$FRAMEWORKS_DIR"/libsw*.*
               xargs -n1 basename | sed 's/\.dylib$//; s/\./ /' | sort | tr '\n' ',' | sed 's/,$//; s/,/, /g')
 [ -n "$FFMPEG_LIBS" ] || { echo "ERROR: no bundled FFmpeg libraries found" >&2; exit 1; }
 
+# The lexiftool identity, from the stamp docker/fetch-lexiftool.sh wrote next
+# to the unpacked zip (its second line is the asset name).
+LEXIFTOOL_VERSION=$(sed -n '2s/^lexiftool-capi-[a-z]*-\(.*\)\.zip$/\1/p' "$LEXIFTOOL_ROOT/.release" 2>/dev/null || true)
+[ -n "$LEXIFTOOL_VERSION" ] || { echo "ERROR: cannot read the lexiftool version from $LEXIFTOOL_ROOT/.release" >&2; exit 1; }
 sed -e "s/@QT_VERSION@/$QT_VERSION/g" \
     -e "s/@QT_SERIES@/$QT_SERIES/g" \
     -e "s/@FFMPEG_LIBS@/$FFMPEG_LIBS/g" \
     -e "s/@KF_VERSION@/$KF_VERSION/g" \
+    -e "s/@LEXIFTOOL_VERSION@/$LEXIFTOOL_VERSION/g" \
     "$PROJECT/licenses/README-macos.txt.in" > "$PORTABLE_DIR/licenses/README.txt"
 if grep -q '@[A-Z_]*@' "$PORTABLE_DIR/licenses/README.txt"; then
     echo "ERROR: unsubstituted placeholder in licenses/README.txt" >&2
@@ -177,6 +184,26 @@ for sub in BlitzView Qt FFmpeg kimageformats; do
     fi
     cp -r "$PROJECT/licenses/$sub" "$PORTABLE_DIR/licenses/"
 done
+
+# lexiftool -- linked statically into the executable, so its license texts
+# ship like every other component's. They are copied from the fetched release
+# zip itself (LICENSE: Artistic License / GPL-1.0-or-later, as Perl;
+# LICENSE-THIRD-PARTY and licenses/: ExifTool's and the embedded Lua, PCRE2,
+# zlib, Brotli, XZ, bzip2 and zstd notices) rather than from a checked-in
+# copy, so they always describe the lexiftool build actually linked.
+for f in LICENSE LICENSE-THIRD-PARTY; do
+    [ -s "$LEXIFTOOL_ROOT/$f" ] || {
+        echo "ERROR: $LEXIFTOOL_ROOT/$f is missing -- the package must not ship without it" >&2
+        exit 1
+    }
+done
+[ -d "$LEXIFTOOL_ROOT/licenses" ] || {
+    echo "ERROR: $LEXIFTOOL_ROOT/licenses/ is missing -- the package must not ship without it" >&2
+    exit 1
+}
+mkdir -p "$PORTABLE_DIR/licenses/lexiftool"
+cp "$LEXIFTOOL_ROOT/LICENSE" "$LEXIFTOOL_ROOT/LICENSE-THIRD-PARTY" "$PORTABLE_DIR/licenses/lexiftool/"
+cp -r "$LEXIFTOOL_ROOT/licenses" "$PORTABLE_DIR/licenses/lexiftool/licenses"
 find "$PORTABLE_DIR/licenses" -type f | sort
 
 # ---------------------------------------------------------------------------

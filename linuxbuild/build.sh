@@ -20,6 +20,16 @@ BUILD_TYPE=${BUILD_TYPE:-Release}
 
 QT_PREFIX="/opt/qt/$QT_VERSION/gcc_64"
 
+# The lexiftool C API, fetched on the host by docker/fetch-lexiftool.sh
+# (Makefile target lexiftool-linux) from the release pinned in
+# docker/lexiftool.env. Linked statically (lib/liblexiftool.a, built against
+# glibc 2.28 like everything else here), so nothing of it lands in app/lib.
+LEXIFTOOL_ROOT=${LEXIFTOOL_ROOT:-$PROJECT/downloads/lexiftool-capi-linux}
+[ -f "$LEXIFTOOL_ROOT/lib/liblexiftool.a" ] || {
+    echo "ERROR: no lexiftool C API at $LEXIFTOOL_ROOT -- run 'make lexiftool-linux' (docker/fetch-lexiftool.sh)" >&2
+    exit 1
+}
+
 # ---------------------------------------------------------------------------
 # Configure.
 #
@@ -42,6 +52,7 @@ cmake \
     -DCMAKE_PREFIX_PATH="$QT_PREFIX" \
     -DFFMPEG_INCLUDE_DIR="/opt/ffmpeg/include" \
     -DFFMPEG_LIB_DIR="$QT_PREFIX/lib" \
+    -DLEXIFTOOL_ROOT="$LEXIFTOOL_ROOT" \
     -DBV_USE_PREGENERATED_BUILDINFO=ON
 
 # ---------------------------------------------------------------------------
@@ -60,5 +71,13 @@ echo "--- linked FFmpeg libraries:"
 ldd "$EXE" | grep -E 'libav|libsw' || true
 echo "--- linked Qt libraries:"
 ldd "$EXE" | grep Qt || true
+
+# lexiftool is linked statically: a liblexiftool.so here would mean the link
+# picked the shared library that sits next to the archive in the zip.
+if ldd "$EXE" | grep -q lexiftool; then
+    echo "ERROR: blitzview links liblexiftool.so -- lexiftool must be linked statically" >&2
+    exit 1
+fi
+echo "--- lexiftool: linked statically ($(sed -n 2p "$LEXIFTOOL_ROOT/.release" 2>/dev/null || echo "$LEXIFTOOL_ROOT"))"
 
 echo "BUILD OK: $EXE"

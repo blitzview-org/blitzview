@@ -28,7 +28,8 @@ if grep -q '@[A-Z_]*@' "$PORTABLE_DIR/licenses/README.txt"; then
     echo "licenses/README.txt still contains template placeholders"; exit 1
 fi
 for f in BlitzView/GPL-3.0.txt Qt/LGPL-3.0.txt Qt/THIRD-PARTY.txt FFmpeg/LGPL-2.1.txt \
-         kimageformats/LGPL-2.0-or-later.txt; do
+         kimageformats/LGPL-2.0-or-later.txt \
+         lexiftool/LICENSE lexiftool/LICENSE-THIRD-PARTY lexiftool/licenses/lua.txt; do
     [ -s "$PORTABLE_DIR/licenses/$f" ] || { echo "MISSING licenses/$f"; exit 1; }
 done
 echo "licenses OK"
