@@ -86,9 +86,18 @@ target instead requires running natively on a Mac. The portable targets
 download the lexiftool C API release pinned in `docker/lexiftool.env` into
 `downloads/` on first use (`curl` + `unzip`); after that they build offline.
 
-Runtime dependencies (optional):
+Runtime dependencies:
 
-- [KImageFormats](https://invent.kde.org/frameworks/kimageformats) for
+- **None for metadata in the portable packages**: lexiftool is linked
+  statically into the BlitzView executable there (Lua and its other
+  components included), so neither ExifTool, Perl nor a lexiftool package
+  needs to be installed.
+- A build of your own against the system lexiftool package (the default of
+  `make build` / `make release` when pkg-config finds it) links it
+  dynamically; that package — including its Lua modules — must then stay
+  installed. Builds against a C API release zip (`LEXIFTOOL_ROOT`) link it
+  statically like the portable packages.
+- Optional: [KImageFormats](https://invent.kde.org/frameworks/kimageformats) for
   additional image format plugins. The portable BlitzView packages already 
   bundle the subset of those plugins that needs no extra codec libraries.
 
