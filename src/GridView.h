@@ -277,6 +277,20 @@ private:
     // The translation folds the pin POINT, never the pinned cell's left
     // edge — see the comment in the implementation.
     FlowParams paintedPinFlow(QPointF* offOut) const;
+    // The same pin state at an explicit lerp position t (0 = From, 1 = To);
+    // paintedPinFlow is pinFlowAt(current reflow t).
+    FlowParams pinFlowAt(qreal t, QPointF* offOut) const;
+    // Integer paint translation of the pinned branch for a pin translation
+    // `off` (paintedPinFlow): the sub-row/scroll-lag offset every branch
+    // carries plus the rounded pin translation. Shared by paintEvent and
+    // pinnedVisibleRange, so the reported range cannot drift from the paint.
+    QPoint pinnedPaintTranslation(const QPointF& off) const;
+    // Items of the pinned plane that intersect the viewport — the inverse
+    // of the fold for the viewport rectangle, at the pin TARGET (t = 1).
+    // updateVisibleRange reports this during a pinned gesture: the PAN
+    // moves the painted plane, not the raster, so the raster range is
+    // stale for the whole drag.
+    void pinnedVisibleRange(int count, int* firstOut, int* lastOut) const;
     void renormPinFlow(FlowParams& f) const;
     // Pin point relative to the pinned CELL's top-left for a given (lerped)
     // icon size: the fixed chrome offset (GridDelegate::thumbInsetX/PadTop,

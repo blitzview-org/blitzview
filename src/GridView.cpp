@@ -815,6 +815,11 @@ GridView::FlowParams GridView::paintedPinFlow(QPointF* offOut) const
     const qreal t = m_reflowAnim->state() == QAbstractAnimation::Running
         ? m_reflowAnim->currentValue().toReal()
         : 1.0;
+    return pinFlowAt(t, offOut);
+}
+
+GridView::FlowParams GridView::pinFlowAt(qreal t, QPointF* offOut) const
+{
     const FlowParams f = lerpFlow(m_zoomPinFlowFrom, m_zoomPinFlowTo, t);
     if (offOut) {
         const QPointF pinPt = m_zoomPinPointFrom
@@ -828,6 +833,47 @@ GridView::FlowParams GridView::paintedPinFlow(QPointF* offOut) const
                       rowVis * f.cellH + po.y());
     }
     return f;
+}
+
+QPoint GridView::pinnedPaintTranslation(const QPointF& off) const
+{
+    return QPoint(0, -qRound(subRowPx() + m_scrollLagPx))
+        + QPoint(qRound(off.x()), qRound(off.y()));
+}
+
+// Visible items of the pinned plane. The PAN (zoomPinFollowMouse) moves
+// the PAINTED plane — pin points and basePx — and leaves the raster
+// (scrollbar, m_gridOffset) where the last step anchored it, so the raster
+// range goes stale the moment the drag starts: the newly visible cells got
+// no wave until the button was released (trace: `paint pinned … white=`
+// climbing to 91 with no `visible reload`/`visible settle` for the whole
+// drag). Inverting the fold for the viewport rectangle gives the exact
+// range for any translation: a plane point (px, py) belongs to strip
+// position floor(py / cellH)·foldW + px (the wrap-around copies paint the
+// adjacent periods), so the viewport covers the strip interval from its
+// top row's left edge to its bottom row's right edge — contiguous because
+// the viewport is at least foldW wide. Same flow and translation as the
+// paint (pinFlowAt + pinnedPaintTranslation), but at the TARGET (t = 1)
+// instead of the current lerp: a running step animation is purely visual,
+// like the reflow — the logical state, and with it the wave, belongs to
+// where it lands (this is called once per step/move, not per frame).
+void GridView::pinnedVisibleRange(int count, int* firstOut, int* lastOut) const
+{
+    QPointF off;
+    const FlowParams p = pinFlowAt(1.0, &off);
+    const QRect r = viewport()->rect().translated(-pinnedPaintTranslation(off));
+    const qreal cellH = qMax(1.0, p.cellH);
+    const qreal cellW = qMax(1.0, p.cellW);
+    const qreal rowTop = std::floor(r.top() / cellH);
+    const qreal rowBot = std::floor(r.bottom() / cellH);
+    const qreal Xa = rowTop * p.foldW + r.left();
+    const qreal Xb = rowBot * p.foldW + r.right();
+    const int first = qBound(0,
+        int(std::floor((Xa - p.basePx) / cellW)), count - 1);
+    const int last = qBound(first,
+        int(std::floor((Xb - p.basePx) / cellW)), count - 1);
+    *firstOut = first;
+    *lastOut = last;
 }
 
 // Re-resolve the pin as the item/in-thumb point under `pt` on the PAINTED
@@ -1286,9 +1332,11 @@ void GridView::paintEvent(QPaintEvent* event)
         // exact for EVERY animation frame, not just the endpoints. Items
         // before the pinned one fold backward (negative rows), items
         // after it forward; the pinned image only scales in place.
+        // pinnedVisibleRange inverts this same flow + translation for the
+        // thumbnail wave — keep the two together.
         QPointF off;
         pinFlow = paintedPinFlow(&off);
-        glideOff += QPoint(qRound(off.x()), qRound(off.y()));
+        glideOff = pinnedPaintTranslation(off);
     } else if (m_zoomGestureActive) {
         glideOff += QPoint(qRound(m_zoomOrigin.x()), qRound(m_zoomOrigin.y()));
     } else if (m_vpGlide->state() == QAbstractAnimation::Running) {
@@ -2668,12 +2716,31 @@ void GridView::updateVisibleRange()
     if (count <= 0)
         return;
 
+    if (m_zoomGestureActive && m_zoomPinned) {
+        // Pinned variant: the raster steps live, but what is ON SCREEN is
+        // the pinned plane — the pan moves it away from the raster, and the
+        // sub-cell residual of every step too. Report the painted plane's
+        // items (see pinnedVisibleRange); a continuous drag then changes the
+        // range on every move and falls under the model's scroll settle rule
+        // exactly like a scrollbar drag: cached cells decode at once, the
+        // urgent wave follows once the plane has been still for
+        // kScrollSettleMs (`visible settle`). The release settle
+        // (m_zoomPinSettling) takes the normal path: its target IS the
+        // raster.
+        int firstItem = 0, lastItem = 0;
+        pinnedVisibleRange(count, &firstItem, &lastItem);
+        m_visibleItemFirst = firstItem;
+        m_visibleItemLast  = lastItem;
+        trackPageRangeChange(firstItem, lastItem);
+        m_sourceModel->setVisibleRows(firstItem, lastItem);
+        return;
+    }
+
     if (m_zoomGestureActive && !m_zoomPinned) {
         // Scale variant: the logical raster is frozen; the visible items
         // follow the scaled display (scaledFlow translated by the zoom
         // origin). Mirror the paint's strip-range math so thumbnails load
-        // for what is on screen. (The pinned variant keeps the raster LIVE
-        // and takes the normal path below.)
+        // for what is on screen.
         const FlowParams p = m_zoomScaledFlow;
         const qreal h = qMax(1, viewport()->height());
         const qreal rowLo = (-m_zoomOrigin.y()) / p.cellH - 1.0;
