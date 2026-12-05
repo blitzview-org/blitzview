@@ -4,6 +4,7 @@
 #include <QList>
 #include <QSize>
 #include <QTimer>
+#include <QElapsedTimer>
 #include <QHash>
 #include <QSet>
 #include <QStringList>
@@ -13,6 +14,7 @@
 #include <QFileSystemWatcher>
 #include <atomic>
 #include <limits>
+#include <optional>
 #include "MediaItem.h"
 
 class ThumbnailLoader;
@@ -90,9 +92,42 @@ public:
 
     const MediaItem& item(int row) const { return m_items.at(row); }
     const QList<MediaItem>& items() const { return m_items; }
+    int rowOf(const QString& path) const { return m_rowByPath.value(path, -1); }
     int unloadedCount() const { return m_unloadedCount; }
 
+    // Metadata re-sort (sorted by Taken while capture times arrive): rows
+    // are REORDERED in place and announced as layoutAboutToBeChanged /
+    // layoutChanged with persistent indexes, not as a reset. During that
+    // layoutChanged the views may ask which paths had their sort key
+    // changed since the previous re-sort — a view anchoring its viewport on
+    // an item must not pick one that just jumped somewhere else.
+    const QSet<QString>& reorderedPaths() const { return m_resortChanged; }
+
+    // Capture times / tags still being read for the displayed items (the
+    // prime's disk-cache misses the service has not answered yet) — the
+    // status bar shows "Reading metadata… done/total" while this is > 0.
+    int metadataOutstanding() const { return m_metaOutstanding.size(); }
+    int metadataTotal() const { return m_metaTotal; }
+
     static QSize thumbnailSize() { return {128, 128}; }
+
+    // Page-completion trace (BLITZVIEW_TRACE_SLIDE, see GridView::paintEvent
+    // "page complete" trace): elapsed time since the visible range
+    // last changed, and whether the wave that filled it was issued
+    // immediately ("reload") or after a scroll settle ("settle"). GridView
+    // reports a page's completion/abandonment through reportPageComplete/
+    // reportPageIncomplete, which only forward the numbers via signal —
+    // MainWindow decides whether to show them (status bar, trace active).
+    qint64 visibleRangeChangedMs() const {
+        return m_visibleRangeChanged.isValid() ? m_visibleRangeChanged.elapsed() : 0;
+    }
+    const char* lastWaveKind() const { return m_lastWaveKind ? m_lastWaveKind : "reload"; }
+    void reportPageComplete(int first, int last, int cells, qint64 ms) {
+        emit pageComplete(first, last, cells, ms);
+    }
+    void reportPageIncomplete(int first, int last, int white, qint64 ms) {
+        emit pageIncomplete(first, last, white, ms);
+    }
 
     // Sync mode: watches the loaded directories for filesystem changes
     // (add/remove/rename) and automatically rescans. Independent of this,
@@ -111,12 +146,24 @@ signals:
     void scanningStarted();
     void scanningFinished();
     void filterChanged();
+    // Outstanding metadata reads for the displayed items changed
+    // (done = total - outstanding); total 0 = nothing pending.
+    void metadataProgress(int done, int total);
+    // Page-completion trace (see visibleRangeChangedMs() above): emitted by
+    // GridView's paint diagnostics, not by this model — it only relays the
+    // numbers so MainWindow's status bar has one place to pick them up.
+    void pageComplete(int first, int last, int cells, qint64 ms);
+    void pageIncomplete(int first, int last, int white, qint64 ms);
 
 private slots:
     void onThumbnailReady(const QStringList& filePaths);
+    void onWaveThumbnailReady(const QStringList& filePaths);
+    void onUrgentWaveDone();
     void flushThumbnailReady();
+    void deliverWaveBatch();
     void onThumbnailFailed(const QStringList& filePaths);
     void onMetadataReady(const QStringList& filePaths);
+    void onMetadataBatchFinished(const QStringList& filePaths);
     void onScrollDebounced();
     void onBackgroundPrefetch();
 
@@ -165,12 +212,46 @@ private:
     QSize                    m_thumbSize{128, 128};
     QTimer*                  m_scrollDebounce = nullptr;
     QTimer*                  m_backgroundPrefetch = nullptr;
+    // Scroll settle rule (see setVisibleRows): a range change that lands
+    // less than kScrollSettleMs after the previous one is a scroll IN
+    // PROGRESS — the visible wave is then deferred to m_scrollDebounce
+    // (one request for the final range) instead of being issued per event.
+    // Invalid until the first range change after a load, so the first wave
+    // of a fresh directory is never delayed.
+    QElapsedTimer            m_visibleRangeChanged;
+    bool                     m_scrollSettlePending = false;
+    // Which kind of request last (re-)issued the visible wave for the
+    // CURRENT range — "reload" (immediate) or "settle" (after a scroll
+    // settle). Read by GridView's "page complete" trace via lastWaveKind().
+    const char*              m_lastWaveKind = nullptr;
+    static constexpr int     kScrollSettleMs = 80;
     // Coalesces the loader's per-item ready notifications: the flood of
     // single-path signals (instant-preview promotion inside the workers) used
     // to run one full decode/visible-range/eviction pass EACH — hundreds per
     // second, which is what made large libraries feel sluggish.
     QTimer*                  m_readyCoalesce = nullptr;
     QSet<QString>            m_readyPending;
+    // Batched delivery of the VISIBLE WAVE (see handleThumbnailReady): while
+    // the loader's urgent wave of at least kThumbBatchMinItems items is
+    // still open, its completed items are held here and delivered together
+    // — when kThumbDeliverMs have passed since the first held item or when
+    // the wave is done, whichever comes first — sorted by row, so the page
+    // fills top-down in a few steps instead of ~20 scattered trickles. Only
+    // wave items are held: cache hits and the background prefetch keep the
+    // 40 ms coalescing above.
+    // While a path is held here, requestDecode refuses it: the lazy decode
+    // paths (data(), the setVisibleRows pre-decode loop) would otherwise
+    // paint the item the moment its small lands in the RAM cache and the
+    // batch would be invisible. A wave's FIRST batch is delivered after
+    // kThumbFirstDeliverMs (m_waveFirstBatchPending, set by every issued
+    // wave), the following ones after kThumbDeliverMs.
+    QTimer*                  m_waveDeliver = nullptr;
+    QSet<QString>            m_waveHeld;
+    qint64                   m_waveHoldStart = 0;
+    bool                     m_waveFirstBatchPending = false;
+    const char*              m_flushReason = nullptr;   // trace tag of the running flush
+    void handleThumbnailReady(const QStringList& filePaths, bool waveItems);
+    void clearReadyState();
     int                      m_visibleFirst = 0;
     int                      m_visibleLast = 0;
     int                      m_scrollDirection = 0;
@@ -247,10 +328,58 @@ private:
     // Async directory scanning
     QFutureWatcher<MediaScanResult>* m_scanWatcher = nullptr;
     quint64 m_scanGeneration = 0;
+    // Applies a finished scan to the model (the reset that populates the
+    // view): cache reconciliation, filter, sort, row index, watches,
+    // prefetch. Split from onScanFinished for the bounded metadata wait.
+    void applyScan(MediaScanResult&& result);
+
+    // Bounded wait for metadata (sort by Taken / tag filter active): the
+    // scan result is HELD here while the prime runs, for at most
+    // kMetaSettleMs — a warm cache answers everything inside the window
+    // and the view appears sorted once, without a single re-sort; a cold
+    // one expires the wait and the view appears with mtime stand-ins as
+    // before. Not used when the view does not depend on metadata (sort by
+    // name …): nothing is delayed there.
+    bool viewDependsOnMetadata() const;
+    void releaseHeldScan(const char* reason);
+    std::optional<MediaScanResult> m_heldScan;
+    QHash<QString, int>            m_heldIndex;    // path → row in m_heldScan->items
+    QElapsedTimer                  m_heldSince;
+    QTimer*                        m_metaSettleTimer = nullptr;
+    static constexpr int           kMetaSettleMs = 300;
 
     // Metadata priming: warms MetadataCache from disk for all items off the
-    // UI thread, returns the paths that are still missing (→ ExifToolService)
-    void primeMetadataAsync();
+    // UI thread, returns the paths that are still missing (→ MetadataService)
+    void primeMetadataAsync(const QStringList& paths);
     QFutureWatcher<QStringList>* m_metaPrimeWatcher = nullptr;
     quint64 m_metaPrimeGeneration = 0;
+    // Prime misses the service has not reported back yet (ready or failed)
+    QSet<QString>                m_metaOutstanding;
+    int                          m_metaTotal = 0;
+    void setMetadataOutstanding(const QStringList& misses);
+    // Drops from outstanding; true when the set just became empty — the one
+    // event that may release a held scan (a path of another load, or one
+    // arriving before the prime set the outstanding set, changes nothing)
+    bool metadataArrived(const QStringList& paths);
+
+    // Coalesced metadata re-sort: onMetadataReady updates the rows and the
+    // Taken column promptly (cheap) but re-sorts at most every
+    // kResortCoalesceMs — one re-sort per published chunk reordered the
+    // rows under the viewport ten times a second (traced: 684 re-sorts,
+    // 166 visible reloads without a scroll). The re-sort runs at once when
+    // nothing is outstanding any more (small directory, everything arrived
+    // in one go), and not at all when no changed row is out of order.
+    void noteTakenChanged(const QString& path);
+    void maybeResort();
+    bool resortNeeded() const;
+    void resortNow();
+    QTimer*                m_resortTimer = nullptr;
+    QSet<QString>          m_resortChanged;       // paths with a new sort key since the last re-sort
+    int                    m_resortChangedCount = 0;
+    static constexpr int   kResortCoalesceMs = 250;
+    // Set by resortNow for the views' next setVisibleRows: the range
+    // numbers may be unchanged while the rows behind them are not, so the
+    // samePriorityRange shortcut must not apply once.
+    bool                   m_rowsReordered = false;
+
 };

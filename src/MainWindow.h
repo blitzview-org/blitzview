@@ -230,6 +230,17 @@ private:
     int m_sidePanelLastWidth = 220;         // slide-in target width
 
     int             m_loadedCount = 0;
+    // "Reading metadata… done/total" tail of the status text while the
+    // model still waits for capture times/tags (metadataProgress)
+    int             m_metaDone = 0;
+    int             m_metaTotal = 0;
+    // Last page-completion readout from GridView's paint diagnostics
+    // (MediaModel::pageComplete/pageIncomplete), shown in the status bar
+    // only while BLITZVIEW_TRACE_SLIDE is active (see the "page complete"/
+    // "page incomplete" trace lines). Empty when tracing is off or nothing
+    // has completed yet.
+    QString         m_pageCompletionText;
+    QString         statusText(int total, int loaded) const;
     QStringList     m_selectedRecursive;
     QStringList     m_selectedIndividual;
 
@@ -264,10 +275,12 @@ private:
     // Metadata edit in flight: outstanding exiftool write jobs, then (for
     // videos with "mtime ← taken") a re-read + C++ setFileTime phase, then
     // cache drop + rescan.
+    void onMetadataWriteDone(const QString& error);
     void finalizeMetadataWrites();
     void onMetadataReadyForMtime(const QStringList& filePaths);
     void finishMetadataEdit();
     int             m_pendingMetaWrites = 0;
+    QStringList     m_pendingMetaWriteErrors;   // writeFailed texts of this edit
     QStringList     m_pendingMetaPaths;
     QStringList     m_pendingMtimeVideos;
 };

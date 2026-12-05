@@ -36,10 +36,40 @@ void PaddedListProxy::setSourceModel(QAbstractItemModel* source)
             this, [this]() { beginResetModel(); });
     connect(source, &QAbstractItemModel::modelReset,
             this, [this]() { endResetModel(); });
-    connect(source, &QAbstractItemModel::layoutAboutToBeChanged,
-            this, [this]() { beginResetModel(); });
-    connect(source, &QAbstractItemModel::layoutChanged,
-            this, [this]() { endResetModel(); });
+    // A layout change (the metadata re-sort: same rows, new order) is
+    // forwarded AS a layout change, with this proxy's persistent indexes
+    // remapped through the source's — the QIdentityProxyModel pattern. The
+    // view's selection model and current index then follow the rows by
+    // themselves. Forwarding it as a reset (the earlier shortcut) cleared
+    // the list's selection, and the mirror pushed that empty selection into
+    // the grid.
+    connect(source, &QAbstractItemModel::layoutAboutToBeChanged, this,
+            [this](const QList<QPersistentModelIndex>&,
+                   QAbstractItemModel::LayoutChangeHint hint) {
+        emit layoutAboutToBeChanged({}, hint);
+        m_layoutProxyIndexes = persistentIndexList();
+        m_layoutSourceIndexes.clear();
+        m_layoutSourceIndexes.reserve(m_layoutProxyIndexes.size());
+        for (const QModelIndex& idx : std::as_const(m_layoutProxyIndexes))
+            m_layoutSourceIndexes.append(QPersistentModelIndex(mapToSource(idx)));
+    });
+    connect(source, &QAbstractItemModel::layoutChanged, this,
+            [this](const QList<QPersistentModelIndex>&,
+                   QAbstractItemModel::LayoutChangeHint hint) {
+        QModelIndexList to;
+        to.reserve(m_layoutProxyIndexes.size());
+        for (int i = 0; i < m_layoutProxyIndexes.size(); ++i) {
+            const QPersistentModelIndex& src = m_layoutSourceIndexes.at(i);
+            // Pad rows map to no source index: they keep their place
+            to.append(src.isValid() ? mapFromSource(src)
+                                    : (isPadRow(m_layoutProxyIndexes.at(i).row())
+                                           ? m_layoutProxyIndexes.at(i) : QModelIndex()));
+        }
+        changePersistentIndexList(m_layoutProxyIndexes, to);
+        m_layoutProxyIndexes.clear();
+        m_layoutSourceIndexes.clear();
+        emit layoutChanged({}, hint);
+    });
     connect(source, &QAbstractItemModel::dataChanged, this,
             [this](const QModelIndex& tl, const QModelIndex& br,
                    const QList<int>& roles) {

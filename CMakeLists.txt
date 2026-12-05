@@ -57,10 +57,12 @@ set(SOURCES
     src/DirectoryPanel.cpp
     src/EditMetadataDialog.cpp
     src/ElidedLabel.cpp
-    src/ExifToolService.cpp
+    src/LexiftoolSessionPool.cpp
+    src/MetadataService.cpp
     src/FileOps.cpp
     src/MediaMimeData.cpp
     src/MetadataCache.cpp
+    src/MetadataParse.cpp
     src/Path.cpp
     src/RenameDialog.cpp
     src/TagFilterDialog.cpp
@@ -79,6 +81,7 @@ set(SOURCES
     src/ViewTransform.cpp
     src/MediaViewer.cpp
     src/ExifThumbExtractor.cpp
+    src/exiflite.c
     src/FfmpegThumbExtractor.cpp
     src/ThumbnailCache.cpp
     src/ThumbnailDiskCache.cpp
@@ -102,11 +105,13 @@ set(HEADERS
     src/DirectoryPanel.h
     src/EditMetadataDialog.h
     src/ElidedLabel.h
-    src/ExifToolService.h
+    src/LexiftoolSessionPool.h
+    src/MetadataService.h
     src/FileOps.h
     src/MediaMimeData.h
     src/MediaMetadata.h
     src/MetadataCache.h
+    src/MetadataParse.h
     src/Path.h
     src/RenameDialog.h
     src/TagFilterDialog.h
@@ -127,6 +132,7 @@ set(HEADERS
     src/ViewTransform.h
     src/MediaViewer.h
     src/ExifThumbExtractor.h
+    src/exiflite.h
     src/FfmpegThumbExtractor.h
     src/ThumbnailCache.h
     src/ThumbnailDiskCache.h
@@ -148,7 +154,8 @@ set(HEADERS
 )
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
-include(cmake/FFmpegTarget.cmake)   # defines bv_ffmpeg
+include(cmake/FFmpegTarget.cmake)     # defines bv_ffmpeg
+include(cmake/LexiftoolTarget.cmake)  # defines bv_lexiftool
 
 add_executable(blitzview ${SOURCES} ${PLATFORM_SOURCES} ${HEADERS} res/blitzview.qrc)
 
@@ -166,6 +173,7 @@ target_link_libraries(blitzview PRIVATE
     Qt6::OpenGLWidgets
     Qt6::Concurrent
     bv_ffmpeg
+    bv_lexiftool
     ${PLATFORM_LIBS}
 )
 
@@ -199,6 +207,9 @@ target_precompile_headers(blitzview PRIVATE
     <QLabel>
     <QApplication>
 )
+# The PCH is C++; the one plain-C unit (the exiflite parser, kept free of
+# any framework so it can be shared with other projects) must not get it.
+set_source_files_properties(src/exiflite.c PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 
 target_compile_definitions(blitzview PRIVATE QT_USE_QSTRINGBUILDER)
 

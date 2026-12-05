@@ -3,6 +3,7 @@
 #include <QAbstractScrollArea>
 #include <QElapsedTimer>
 #include <QList>
+#include <QPair>
 #include <QPointF>
 #include <QSet>
 #include <QSize>
@@ -202,6 +203,13 @@ private slots:
     void onZoomIdleCheck();
 
 private:
+    // Page-completion trace (BLITZVIEW_TRACE_SLIDE, "page complete" trace
+    // line): called from updateVisibleRange() with the freshly computed
+    // range, before it is handed to the model. Reports the PREVIOUS range as
+    // "page incomplete" if it changed before paintEvent ever reported it
+    // complete, then starts timing the new one.
+    void trackPageRangeChange(int firstItem, int lastItem);
+
     // --- Reflow animation (paint-only) ---
     // A raster is fully described by these four values.
     struct LayoutParams {
@@ -399,6 +407,16 @@ private:
     QList<QUrl> selectedUrls() const;
     void captureViewState();   // on modelAboutToBeReset: paths of selection + top-left item
     void restoreViewState();   // on modelReset: re-select and re-scroll by path
+    // Metadata re-sort (layoutAboutToBeChanged / layoutChanged, same rows
+    // in a new order): every row-indexed state is carried across by path,
+    // and the viewport is ANCHORED — the visible item nearest the top-left
+    // whose sort key did not change in this re-sort keeps its screen
+    // position (the row index changes, the content does not). Not anchored
+    // while the user scrolls (since the last re-sort, or a handle drag), or
+    // during a zoom gesture / reflow / panel slide, whose frozen geometry
+    // must not be moved from under them.
+    void captureReorderState();
+    void applyReorderState();
 
     MediaModel*            m_sourceModel  = nullptr;
     GridDelegate*          m_delegate     = nullptr;
@@ -495,6 +513,14 @@ private:
     // handler skip repaints for off-screen thumbnail deliveries.
     int                    m_visibleItemFirst = 0;
     int                    m_visibleItemLast = -1;
+    // Page-completion trace (BLITZVIEW_TRACE_SLIDE only, "page complete"/
+    // "page incomplete" trace lines): the range currently being timed, and
+    // whether that completion (or its abandonment) has already been
+    // reported once. Reset whenever updateVisibleRange() sees a new range.
+    int                    m_pageRangeFirst = -1;
+    int                    m_pageRangeLast = -1;
+    bool                   m_pageCompletionReported = false;
+    int                    m_lastWhiteCells = 0;
     QSlider*               m_sizeSlider = nullptr;
     QPoint                 m_dragStartPos;
     int                    m_dragStartIndex = -1;
@@ -530,9 +556,18 @@ private:
     QString                m_dropTargetDir;
 
     // View state across model resets (rescan after metadata edit, rename,
-    // drop, re-sort): selection and scroll anchor survive by file path
+    // drop, explicit sort): selection and scroll anchor survive by file path
     QSet<QString>          m_savedSelectedPaths;
     QString                m_savedTopLeftPath;
+    // State carried across a metadata re-sort (see captureReorderState)
+    struct ReorderState {
+        QList<QPair<QString, int>> visible;   // (path, old item index), top-left first
+        QSet<QString> selectedPaths;
+        QString       hoverPath, pendingClickPath, ctrlPressPath, dragStartPath, zoomPinPath;
+    };
+    ReorderState           m_reorder;
+    bool                   m_scrolledSinceResort = false;   // user scroll → no anchoring once
+    bool                   m_anchoringScroll = false;       // our own scrollbar write
 
     // Reflow animation state: frozen start flow (valid while the animation
     // runs; the target flow is derived from the live raster each frame)

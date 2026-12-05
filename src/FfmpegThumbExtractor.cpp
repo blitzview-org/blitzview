@@ -8,10 +8,143 @@ extern "C" {
 #include <libavutil/imgutils.h>
 }
 
+#include <QRegularExpression>
 #include <QTransform>
 #include <cmath>
 
+#include "exiflite.h"
+
 namespace {
+
+// The format-level metadata (see VideoMetaResult in the header).
+void readFormatMetadata(AVFormatContext* fmt, bool xmpExported, VideoMetaResult& meta)
+{
+    meta.state = VideoMetaResult::State::None;
+    meta.tags.clear();
+
+    // Only the QuickTime family: these keys and the UTC convention are its.
+    const QByteArray demuxer = fmt->iformat && fmt->iformat->name ? fmt->iformat->name : "";
+    if (!demuxer.split(',').contains("mov")) {
+        meta.reason = "not a QuickTime-family container";
+        return;
+    }
+    if (!xmpExported) {
+        meta.reason = "demuxer did not take export_xmp";
+        return;
+    }
+
+    auto tag = [](AVDictionary* d, const char* key) -> QString {
+        const AVDictionaryEntry* e = av_dict_get(d, key, nullptr, 0);
+        return e && e->value ? QString::fromUtf8(e->value) : QString();
+    };
+
+    // creation_time: FFmpeg prints the mvhd time as "YYYY-MM-DDTHH:MM:SS.ffffffZ".
+    // Pass it on in ISO form (the date parser takes ISO and exiftool's
+    // colon form alike); the 6-digit fraction is cut to 3 for QDateTime.
+    static const QRegularExpression isoUtc(
+        QStringLiteral("^(\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2})(?:\\.(\\d{1,6}))?Z$"));
+    const QString created = tag(fmt->metadata, "creation_time");
+    QString createDate;
+    if (!created.isEmpty()) {
+        const auto m = isoUtc.match(created);
+        if (!m.hasMatch()) {
+            meta.reason = "creation_time in an unexpected form";
+            return;
+        }
+        createDate = m.captured(1);
+        const QString frac = m.captured(2).left(3);
+        if (!frac.isEmpty() && frac.toInt() != 0)
+            createDate += QLatin1Char('.') + frac;
+        createDate += QLatin1Char('Z');
+    }
+
+    // The full reader prefers the track's MediaCreateDate (mdhd) over the
+    // movie's CreateDate (mvhd). They are the same instant on every file we
+    // know; when a track disagrees the fast path cannot know which the full
+    // reader would pick first, so it steps aside.
+    for (unsigned i = 0; i < fmt->nb_streams; ++i) {
+        const QString st = tag(fmt->streams[i]->metadata, "creation_time");
+        if (!st.isEmpty() && st != created) {
+            meta.reason = "track creation_time differs from the movie's";
+            return;
+        }
+    }
+
+    // iPhone: the on-site wall clock incl. offset, stored as ISO text
+    // ("2024-05-01T12:34:56+0200"); exiftool shows it as
+    // "2024:05:01 12:34:56+02:00" — rewrite to that exact text so both
+    // readers parse identical strings.
+    static const QRegularExpression isoOffset(
+        QStringLiteral("^(\\d{4})-(\\d{2})-(\\d{2})T(\\d{2}:\\d{2}:\\d{2})(?:\\.\\d+)?([+-])(\\d{2}):?(\\d{2})$"));
+    const QString creationdate = tag(fmt->metadata, "com.apple.quicktime.creationdate");
+    QString creationDate;
+    if (!creationdate.isEmpty()) {
+        const auto m = isoOffset.match(creationdate);
+        if (!m.hasMatch()) {
+            meta.reason = "com.apple.quicktime.creationdate in an unexpected form";
+            return;
+        }
+        creationDate = m.captured(1) + QLatin1Char(':') + m.captured(2) + QLatin1Char(':')
+                     + m.captured(3) + QLatin1Char(' ') + m.captured(4)
+                     + m.captured(5) + m.captured(6) + QLatin1Char(':') + m.captured(7);
+    }
+
+    const QString androidTz = tag(fmt->metadata, "com.samsung.android.utc_offset");
+
+    if (createDate.isEmpty() && creationDate.isEmpty()) {
+        meta.reason = "no creation time";
+        return;
+    }
+
+    QStringList subjects;
+    const AVDictionaryEntry* xmp = av_dict_get(fmt->metadata, "xmp", nullptr, 0);
+    if (xmp && xmp->value) {
+        const size_t len = strlen(xmp->value);
+        QByteArray buf(int(qMin<size_t>(len + 1, 64 * 1024)), Qt::Uninitialized);
+        int count = 0;
+        size_t used = 0;
+        if (exiflite_xmp_subjects(xmp->value, len, buf.data(), size_t(buf.size()),
+                                   &count, &used) != EXIFLITE_XMP_OK) {
+            meta.reason = "XMP not understood";
+            return;
+        }
+        const char* p = buf.constData();
+        for (int i = 0; i < count; ++i) {
+            const QString v = QString::fromUtf8(p).trimmed();
+            if (!v.isEmpty())
+                subjects.append(v);
+            p += strlen(p) + 1;
+        }
+    }
+
+    if (!createDate.isEmpty())
+        meta.tags.insert(QStringLiteral("CreateDate"), {createDate});
+    if (!creationDate.isEmpty())
+        meta.tags.insert(QStringLiteral("CreationDate"), {creationDate});
+    if (!androidTz.isEmpty())
+        meta.tags.insert(QStringLiteral("AndroidTimeZone"), {androidTz.trimmed()});
+    if (!subjects.isEmpty())
+        meta.tags.insert(QStringLiteral("Subject"), subjects);
+    meta.state = VideoMetaResult::State::Complete;
+    meta.reason = nullptr;
+}
+
+// avformat_open_input with the mov demuxer's export_xmp option (the XMP
+// packet of the uuid/XMP_ box then appears as fmt->metadata["xmp"]). Returns
+// false when the container did not open. *xmpExported says whether the
+// demuxer consumed the option — one that does not know it leaves it in the
+// dictionary. The path is UTF-8 on every platform: FFmpeg's file protocol
+// converts it to a wide path on Windows itself, so QFile::encodeName (the
+// ANSI code page there) would break non-ASCII names.
+bool openInput(const QByteArray& pathUtf8, AVFormatContext** fmtCtx, bool* xmpExported)
+{
+    AVDictionary* opts = nullptr;
+    av_dict_set(&opts, "export_xmp", "1", 0);
+    const int rc = avformat_open_input(fmtCtx, pathUtf8.constData(), nullptr, &opts);
+    *xmpExported = av_dict_get(opts, "export_xmp", nullptr, 0) == nullptr;
+    av_dict_free(&opts);
+    return rc >= 0;
+}
 
 // Display rotation from the stream's display-matrix side data (phone videos
 // store portrait orientation this way). Returns the clockwise angle the
@@ -52,13 +185,35 @@ int displayRotationCW(const AVStream* stream)
 
 } // namespace
 
-QImage extractVideoThumbnail(const QString& filePath, const QSize& targetSize)
+VideoMetaResult extractVideoMetadata(const QString& filePath)
+{
+    VideoMetaResult meta;
+    AVFormatContext* fmtCtx = nullptr;
+    bool xmpExported = false;
+    if (!openInput(filePath.toUtf8(), &fmtCtx, &xmpExported)) {
+        meta.reason = "container did not open";
+        return meta;
+    }
+    // Stream creation times (mdhd) are read by the demuxer's header parse;
+    // find_stream_info is not needed for them.
+    readFormatMetadata(fmtCtx, xmpExported, meta);
+    avformat_close_input(&fmtCtx);
+    return meta;
+}
+
+QImage extractVideoThumbnail(const QString& filePath, const QSize& targetSize,
+                             VideoMetaResult* meta)
 {
     const QByteArray pathUtf8 = filePath.toUtf8();
 
     AVFormatContext* fmtCtx = nullptr;
-    if (avformat_open_input(&fmtCtx, pathUtf8.constData(), nullptr, nullptr) < 0)
+    bool xmpExported = false;
+    if (!openInput(pathUtf8, &fmtCtx, &xmpExported)) {
+        if (meta) meta->reason = "container did not open";
         return {};
+    }
+    if (meta)
+        readFormatMetadata(fmtCtx, xmpExported, *meta);
 
     if (avformat_find_stream_info(fmtCtx, nullptr) < 0) {
         avformat_close_input(&fmtCtx);

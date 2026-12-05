@@ -10,7 +10,7 @@
 #include "FileOps.h"
 #include "ElidedLabel.h"
 #include "EditMetadataDialog.h"
-#include "ExifToolService.h"
+#include "MetadataService.h"
 #include "MetadataCache.h"
 #include "FullscreenTransition.h"
 #include "RenameDialog.h"
@@ -723,15 +723,15 @@ MainWindow::MainWindow(const QStringList& initialDirs, QWidget* parent,
         updateStatusBar(m_model->rowCount());
         onThumbnailLoaded();
     });
-    connect(&ExifToolService::instance(), &ExifToolService::writeFinished,
+    connect(&MetadataService::instance(), &MetadataService::writeFinished,
             this, [this](const QStringList&) {
-        if (m_pendingMetaWrites <= 0)
-            return;
-        if (--m_pendingMetaWrites > 0)
-            return;
-        finalizeMetadataWrites();
+        onMetadataWriteDone(QString());
     });
-    connect(&ExifToolService::instance(), &ExifToolService::metadataReady,
+    connect(&MetadataService::instance(), &MetadataService::writeFailed,
+            this, [this](const QStringList&, const QString& error) {
+        onMetadataWriteDone(error);
+    });
+    connect(&MetadataService::instance(), &MetadataService::metadataReady,
             this, &MainWindow::onMetadataReadyForMtime);
 
     // Connect grid/table double-click
@@ -747,10 +747,43 @@ MainWindow::MainWindow(const QStringList& initialDirs, QWidget* parent,
     m_statusThrottle->setSingleShot(true);
     m_statusThrottle->setInterval(200);
     connect(m_statusThrottle, &QTimer::timeout, this, &MainWindow::onThumbnailLoaded);
+    // Metadata still being read for the displayed files (sort by Taken /
+    // tag filter wait for it): same throttled status text, the end shows
+    // at once so the tail does not linger
+    connect(m_model, &MediaModel::metadataProgress, this, [this](int done, int total) {
+        m_metaDone = done;
+        m_metaTotal = total;
+        if (total == 0)
+            onThumbnailLoaded();
+        else if (!m_statusThrottle->isActive())
+            m_statusThrottle->start();
+    });
     connect(m_model, &QAbstractItemModel::dataChanged,
             this, [this](const QModelIndex&, const QModelIndex&, const QList<int>&) {
         if (!m_statusThrottle->isActive())
             m_statusThrottle->start();
+    });
+    // Page-completion readout (GridView's paint diagnostics via the model,
+    // the "page complete"/"page incomplete" trace lines): only meaningful
+    // while tracing, and
+    // shown promptly rather than waiting out the 200 ms throttle — the
+    // point is to see the completion moment the trace proves happened.
+    connect(m_model, &MediaModel::pageComplete, this,
+            [this](int first, int last, int cells, qint64 ms) {
+        if (!slideTraceEnabled())
+            return;
+        m_pageCompletionText = tr("page %1..%2 complete in %3 ms")
+            .arg(first).arg(last).arg(ms);
+        Q_UNUSED(cells);
+        onThumbnailLoaded();
+    });
+    connect(m_model, &MediaModel::pageIncomplete, this,
+            [this](int first, int last, int white, qint64 ms) {
+        if (!slideTraceEnabled())
+            return;
+        m_pageCompletionText = tr("page %1..%2 incomplete: %3 white after %4 s")
+            .arg(first).arg(last).arg(white).arg(ms / 1000.0, 0, 'f', 1);
+        onThumbnailLoaded();
     });
 
     // Window layout: a clone mirrors its source (offset so it does not hide
@@ -953,6 +986,21 @@ void MainWindow::buildToolBar()
     m_sortOrderCombo->addItem(tr("Ascending"), Qt::AscendingOrder);
     m_sortOrderCombo->addItem(tr("Descending"), Qt::DescendingOrder);
     tb->addWidget(m_sortOrderCombo);
+    // Dev knob: BLITZVIEW_SORT=<name|size|modified|created|taken|type>[,desc]
+    // picks the start sort — headless runs have no way to operate the
+    // combos (the sort choice is not persisted).
+    if (const QByteArray env = qgetenv("BLITZVIEW_SORT"); !env.isEmpty()) {
+        const QList<QByteArray> parts = env.toLower().split(',');
+        static const QHash<QByteArray, int> columns{
+            {"name", MediaModel::Col_FileName},    {"size", MediaModel::Col_FileSize},
+            {"modified", MediaModel::Col_ModifiedDate}, {"created", MediaModel::Col_CreatedDate},
+            {"taken", MediaModel::Col_Taken},      {"type", MediaModel::Col_FileType}};
+        const int idx = m_sortColumnCombo->findData(columns.value(parts.first(), -1));
+        if (idx >= 0)
+            m_sortColumnCombo->setCurrentIndex(idx);
+        if (parts.size() > 1 && parts.at(1) == "desc")
+            m_sortOrderCombo->setCurrentIndex(m_sortOrderCombo->findData(Qt::DescendingOrder));
+    }
 
     m_gridView->setIconSizeSlider(m_sizeSlider);
     m_tableView->setThumbnailSize(m_tableSizeSlider->value());
@@ -1280,8 +1328,8 @@ void MainWindow::closeEvent(QCloseEvent* event)
     const qint64 tClose = slideTraceMs();
     // Stop this window's background work right away: a library of tens of
     // thousands of files keeps the loader busy for minutes, and the pool is
-    // only waited for (not cancelled) in ~MediaModel. The exiftool daemon is
-    // shut down centrally in aboutToQuit — doing it here would kill it for
+    // only waited for (not cancelled) in ~MediaModel. The metadata service is
+    // shut down centrally in aboutToQuit — doing it here would stop it for
     // the OTHER windows too when just one clone closes.
     if (m_model)
         m_model->cancelBackgroundWork();
@@ -2255,9 +2303,12 @@ void MainWindow::onEditMetadataRequested(const QList<int>& rows)
     if (rows.isEmpty() || m_pendingMetaWrites > 0 || !m_pendingMtimeVideos.isEmpty())
         return;
 
-    if (!ExifToolService::instance().isAvailable()) {
+    // No session, no write: say so instead of showing a dialog whose OK
+    // would do nothing (the service reports such a write as failed, but the
+    // user is better told before filling the dialog in).
+    if (!MetadataService::instance().isAvailable()) {
         QMessageBox::warning(this, tr("Edit Metadata"),
-            tr("exiftool is not installed (package perl-image-exiftool)."));
+            tr("Metadata support is unavailable: lexiftool could not be started."));
         return;
     }
 
@@ -2275,7 +2326,7 @@ void MainWindow::onEditMetadataRequested(const QList<int>& rows)
 
     // The tag list shows STATE, so it has to be complete before the dialog
     // opens. get() already covers memory and disk; only real misses go to the
-    // exiftool daemon, and those are awaited with a bounded wait rather than
+    // metadata service, and those are awaited with a bounded wait rather than
     // showing a list that is quietly wrong.
     QStringList missing;
     for (const QString& p : allPaths)
@@ -2285,8 +2336,8 @@ void MainWindow::onEditMetadataRequested(const QList<int>& rows)
         QApplication::setOverrideCursor(Qt::WaitCursor);
         QEventLoop loop;
         QSet<QString> pending(missing.cbegin(), missing.cend());
-        auto conn = connect(&ExifToolService::instance(),
-                            &ExifToolService::metadataReady, &loop,
+        auto conn = connect(&MetadataService::instance(),
+                            &MetadataService::metadataReady, &loop,
                             [&](const QStringList& done) {
             for (const QString& p : done)
                 pending.remove(p);
@@ -2295,7 +2346,7 @@ void MainWindow::onEditMetadataRequested(const QList<int>& rows)
         });
         QTimer::singleShot(4000, &loop, &QEventLoop::quit);   // never hang
         for (const QString& p : missing)
-            ExifToolService::instance().requestNow(p);
+            MetadataService::instance().requestNow(p);
         loop.exec();
         disconnect(conn);
         QApplication::restoreOverrideCursor();
@@ -2390,7 +2441,7 @@ void MainWindow::onEditMetadataRequested(const QList<int>& rows)
             }
         }
         if (!args.isEmpty()) {
-            ExifToolService::instance().queueWrite(paths, args);
+            MetadataService::instance().queueWrite(paths, args);
             ++m_pendingMetaWrites;
         }
         if (e.setMtimeToTaken) {
@@ -2404,7 +2455,7 @@ void MainWindow::onEditMetadataRequested(const QList<int>& rows)
             } else {
                 // Images: DateTimeOriginal IS the wall clock; a separate job
                 // AFTER the shift job (FIFO) copies the shifted value
-                ExifToolService::instance().queueWrite(paths,
+                MetadataService::instance().queueWrite(paths,
                     {QStringLiteral("-FileModifyDate<DateTimeOriginal")});
                 ++m_pendingMetaWrites;
             }
@@ -2424,6 +2475,34 @@ void MainWindow::onEditMetadataRequested(const QList<int>& rows)
     }
 }
 
+// One queued write came back, successfully (error empty) or not. The
+// finalize steps (video mtime phase, rescan) run only once EVERY write of
+// the edit is back, and only when all of them succeeded: a failed write is
+// reported instead — the files are not what the dialog promised, the mtime
+// copy would stamp pre-edit values. The caches are dropped and the folder
+// rescanned either way, since exiftool may have rewritten some of the files
+// before it failed.
+void MainWindow::onMetadataWriteDone(const QString& error)
+{
+    if (m_pendingMetaWrites <= 0)
+        return;
+    if (!error.isEmpty())
+        m_pendingMetaWriteErrors.append(error);
+    if (--m_pendingMetaWrites > 0)
+        return;
+    if (m_pendingMetaWriteErrors.isEmpty()) {
+        finalizeMetadataWrites();
+        return;
+    }
+    const QString errors = m_pendingMetaWriteErrors.join(QStringLiteral("\n\n"));
+    m_pendingMetaWriteErrors.clear();
+    m_pendingMtimeVideos.clear();
+    MetadataCache::instance().remove(m_pendingMetaPaths);
+    finishMetadataEdit();
+    QMessageBox::warning(this, tr("Edit Metadata"),
+        tr("The metadata could not be written.\n\n%1").arg(errors));
+}
+
 void MainWindow::finalizeMetadataWrites()
 {
     // All exiftool writes are done. Drop stale cache entries (the disk
@@ -2437,7 +2516,7 @@ void MainWindow::finalizeMetadataWrites()
     // Video mtime phase: re-read the (possibly shifted) metadata; the
     // arriving capture-site wall clocks drive setFileTime in
     // onMetadataReadyForMtime, which then finishes the edit.
-    ExifToolService::instance().request(m_pendingMtimeVideos);
+    MetadataService::instance().request(m_pendingMtimeVideos);
 }
 
 void MainWindow::onMetadataReadyForMtime(const QStringList& filePaths)
@@ -2586,14 +2665,24 @@ void MainWindow::reapplySort()
         m_tableView->showSortIndicator(col, order);
 }
 
+QString MainWindow::statusText(int total, int loaded) const
+{
+    QString text = m_model->isFiltered()
+        ? tr("%1 of %2 files (filtered)  |  %3 loaded")
+              .arg(total).arg(m_model->masterCount()).arg(loaded)
+        : tr("%1 files  |  %2 loaded").arg(total).arg(loaded);
+    if (m_metaTotal > 0)
+        text += tr("  |  Reading metadata… %1/%2").arg(m_metaDone).arg(m_metaTotal);
+    if (slideTraceEnabled() && !m_pageCompletionText.isEmpty())
+        text += QStringLiteral("  |  ") + m_pageCompletionText;
+    return text;
+}
+
 void MainWindow::updateStatusBar(int total)
 {
     m_loadedCount = 0;
-    if (m_model->isFiltered())
-        m_statusLabel->setText(tr("%1 of %2 files (filtered)  |  0 loaded")
-                                   .arg(total).arg(m_model->masterCount()));
-    else
-        m_statusLabel->setText(tr("%1 files  |  0 loaded").arg(total));
+    m_pageCompletionText.clear();
+    m_statusLabel->setText(statusText(total, 0));
 }
 
 void MainWindow::onThumbnailLoaded()
@@ -2601,9 +2690,5 @@ void MainWindow::onThumbnailLoaded()
     const int total = m_model->rowCount();
     const int loaded = total - m_model->unloadedCount();
     m_loadedCount = loaded;
-    if (m_model->isFiltered())
-        m_statusLabel->setText(tr("%1 of %2 files (filtered)  |  %3 loaded")
-                                   .arg(total).arg(m_model->masterCount()).arg(loaded));
-    else
-        m_statusLabel->setText(tr("%1 files  |  %2 loaded").arg(total).arg(loaded));
+    m_statusLabel->setText(statusText(total, loaded));
 }

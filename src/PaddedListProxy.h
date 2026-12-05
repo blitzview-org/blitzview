@@ -1,6 +1,8 @@
 #pragma once
 
 #include <QAbstractProxyModel>
+#include <QList>
+#include <QPersistentModelIndex>
 
 // Adds one blank row before the first and one after the last source row.
 // The list view uses them as the DUMMY SPACE its Ctrl+wheel zoom anchor
@@ -38,4 +40,12 @@ public:
     QVariant headerData(int section, Qt::Orientation orientation,
                         int role = Qt::DisplayRole) const override;
     Qt::ItemFlags flags(const QModelIndex& index) const override;
+
+private:
+    // Persistent-index remap across a source layout change (see
+    // setSourceModel): this proxy's persistent indexes at
+    // layoutAboutToBeChanged and their source counterparts, which the
+    // source updates itself.
+    QModelIndexList               m_layoutProxyIndexes;
+    QList<QPersistentModelIndex>  m_layoutSourceIndexes;
 };

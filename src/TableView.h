@@ -2,6 +2,9 @@
 
 #include <QTableView>
 #include <QList>
+#include <QPair>
+#include <QString>
+#include <QList>
 #include <QPoint>
 #include <QRect>
 #include <QString>
@@ -144,4 +147,14 @@ private:
     int                    m_panStartV = 0;
     // Guard: applying a mirrored selection must not echo back out
     bool                   m_applyingSelection = false;
+    // Metadata re-sort (source layoutChanged, forwarded by the proxy): the
+    // selection follows through persistent indexes by itself; the viewport
+    // is anchored on the first visible row whose sort key did not change,
+    // and the hover frame follows its file. Captured at
+    // layoutAboutToBeChanged.
+    struct ReorderState {
+        QList<QPair<QString, int>> visible;   // (path, viewport y of its row), top first
+        QString hoverPath;
+    };
+    ReorderState           m_reorder;
 };

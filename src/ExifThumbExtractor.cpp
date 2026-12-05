@@ -3,227 +3,201 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <cstring>
+
 #include "MediaReadGate.h"
-#include <QtEndian>
+#include "exiflite.h"
 
-// Lightweight JPEG EXIF thumbnail extractor.
-// Parses: SOI → APP1 marker → TIFF header → IFD0 → IFD1 → thumbnail offset/length.
-// Only reads the EXIF segment (typically first 64KB), never the full image.
+// Adapter between the Qt-side readers and the plain-C exiflite parser: owns
+// the file handle and the read slot, feeds the parser the 64 KB header plus
+// a read callback for what lies beyond, and maps the C result onto
+// ExifThumbResult / MetadataTags. All JPEG knowledge lives in exiflite.c.
 
-static constexpr int kMaxExifRead = 65536;
+namespace {
 
-static inline quint16 readU16(const uchar* p, bool bigEndian)
-{
-    return bigEndian ? qFromBigEndian<quint16>(p) : qFromLittleEndian<quint16>(p);
-}
+constexpr qint64 kFirstRead  = 64 * 1024;          // the header read
+constexpr qint64 kMaxPrefix  = 1024 * 1024;        // sequential growth cap
+constexpr size_t kTagBufCap  = 16 * 1024;          // dc:subject + IPTC keywords, UTF-8
 
-static inline quint32 readU32(const uchar* p, bool bigEndian)
-{
-    return bigEndian ? qFromBigEndian<quint32>(p) : qFromLittleEndian<quint32>(p);
-}
+// The file prefix the parser works on. exiflite gets the first 64 KB as its
+// buffer and asks the callback for anything beyond; the callback does NOT
+// seek-read those few bytes but extends the prefix sequentially (next chunk
+// = current size, i.e. 64 → 128 → 256 → 512 KB → 1 MB) and serves from it.
+// Phone JPEGs put the SOF behind ~100 KB of vendor APPn blobs: the old
+// per-segment seeks (`extra=6..12` four-byte reads per file) cost more on
+// a disk than the header read itself; one sequential 64 KB append does not.
+// Requests beyond the cap fall back to a direct read (counted too).
+struct PrefixReader {
+    QFile*     file;
+    QByteArray buf;
+    int        reads = 0;   // file reads beyond the first chunk
+    qint64     bytes = 0;   // bytes read in total
+    qint64     readNs = 0;  // wall time of those further reads (diagnostics)
 
-// Full-image dimensions from the SOF marker. Walks the marker chain from
-// SOI: inside the already-read header for free, beyond it with a 4-byte
-// seek+read per segment. Modern phone JPEGs place SOF past the 64 KB header
-// (Samsung: 60–75 KB, after a 40–50 KB APP1 plus ICC/XMP); the previous
-// fallback for that case was a QImageReader on the whole file — one 3 MB
-// read per thumbnail on the USB disk, for two numbers, and it made the
-// cold visible wave crawl at ~300 ms per cell. Runs inside the read slot.
-static void parseSofDimensions(QFile& file, const QByteArray& header, ExifThumbResult& result)
-{
-    const uchar* d = reinterpret_cast<const uchar*>(header.constData());
-    const qint64 size = header.size();
-    if (size < 4 || d[0] != 0xFF || d[1] != 0xD8)
-        return;
+    // Grow the prefix until it covers [0, end) or EOF / cap stops it.
+    void grow(qint64 end)
+    {
+        while (buf.size() < end && buf.size() < kMaxPrefix) {
+            const qint64 chunk = qMax<qint64>(kFirstRead, buf.size());
+            const qint64 want = qMin(qMax(chunk, end - buf.size()), kMaxPrefix - buf.size());
+            QElapsedTimer t;
+            t.start();
+            if (!file->seek(buf.size()))
+                return;
+            const QByteArray more = file->read(want);
+            readNs += t.nsecsElapsed();
+            ++reads;
+            bytes += more.size();
+            if (more.isEmpty())
+                return;
+            buf.append(more);
+            if (more.size() < want)
+                return;   // EOF
+        }
+    }
 
-    constexpr qint64 kMaxWalk = 16 * 1024 * 1024;
-    auto isSof = [](quint8 m) {
-        return (m >= 0xC0 && m <= 0xC3) || (m >= 0xC5 && m <= 0xC7) ||
-               (m >= 0xC9 && m <= 0xCB) || (m >= 0xCD && m <= 0xCF);
-    };
-    auto readAt = [&](qint64 pos, uchar* out, int n) -> bool {
-        if (pos + n <= size) {
-            memcpy(out, d + pos, n);
+    // Reads [offset, offset+len) into dst; false on a short read.
+    bool readAt(qint64 offset, char* dst, qint64 len)
+    {
+        const qint64 end = offset + len;
+        if (end > buf.size() && end <= kMaxPrefix)
+            grow(end);
+        if (end <= buf.size()) {
+            memcpy(dst, buf.constData() + offset, size_t(len));
             return true;
         }
-        return file.seek(pos) && file.read(reinterpret_cast<char*>(out), n) == n;
-    };
-
-    qint64 pos = 2;
-    while (pos + 4 <= kMaxWalk) {
-        uchar hdr[4];
-        if (!readAt(pos, hdr, 4))
-            return;
-        if (hdr[0] != 0xFF)
-            return;
-        const quint8 m = hdr[1];
-        if (m == 0xFF) { ++pos; continue; }                       // fill byte
-        if (m == 0xDA) return;                                    // SOS: no SOF seen
-        if (m == 0x01 || (m >= 0xD0 && m <= 0xD7)) { pos += 2; continue; } // no length
-        const int len = (hdr[2] << 8) | hdr[3];
-        if (isSof(m)) {
-            uchar sof[5];   // precision, height(2), width(2)
-            if (!readAt(pos + 4, sof, 5))
-                return;
-            result.imageHeight = (sof[1] << 8) | sof[2];
-            result.imageWidth  = (sof[3] << 8) | sof[4];
-            return;
-        }
-        if (len < 2)
-            return;
-        pos += 2 + len;
+        QElapsedTimer t;
+        t.start();
+        if (!file->seek(offset))
+            return false;
+        const qint64 n = file->read(dst, len);
+        readNs += t.nsecsElapsed();
+        ++reads;
+        bytes += qMax<qint64>(0, n);
+        return n == len;
     }
+};
+
+size_t readAtPrefix(void* user, uint64_t offset, void* buf, size_t len)
+{
+    auto* r = static_cast<PrefixReader*>(user);
+    return r->readAt(qint64(offset), static_cast<char*>(buf), qint64(len)) ? len : 0;
 }
 
-ExifThumbResult extractExifThumbnail(const QString& filePath, bool urgent)
+QStringList unpackTags(const char* p, int count)
+{
+    QStringList out;
+    out.reserve(count);
+    for (int i = 0; i < count; ++i) {
+        const QString v = QString::fromUtf8(p).trimmed();
+        if (!v.isEmpty())
+            out.append(v);
+        p += strlen(p) + 1;
+    }
+    return out;
+}
+
+ExifThumbResult readExif(const QString& filePath, bool urgent, bool wantThumb)
 {
     ExifThumbResult result;
+    exiflite qi{};
+    char tagbuf[kTagBufCap];
+    QFile file(filePath);
+    PrefixReader prefix{&file};
 
-    QByteArray header;
     {
         const MediaReadSlot slot(urgent);   // storage access only, see MediaReadGate.h
         result.waitMs = slot.waitMs();
         QElapsedTimer timer;
         timer.start();
-        QFile file(filePath);
         if (!file.open(QIODevice::ReadOnly))
             return result;
-        header = file.read(kMaxExifRead);
-        parseSofDimensions(file, header, result);
+        prefix.buf = file.read(kFirstRead);
+        prefix.bytes = prefix.buf.size();
         result.readMs = timer.elapsed();
+
+        // Parse while the file is open: the parser sees the 64 KB header as
+        // its buffer; segment headers and segments past it (SOF sits there
+        // on phone JPEGs) come through the callback, which grows the prefix.
+        // The parser's own buffer pointer stays valid: QByteArray::append
+        // may reallocate, but exiflite only reads [0, 64 KB) through it.
+        timer.restart();
+        const QByteArray header = prefix.buf;   // shared, not copied, until grow()
+        exiflite_parse(reinterpret_cast<const uint8_t*>(header.constData()),
+                        size_t(header.size()), readAtPrefix, &prefix,
+                        tagbuf, sizeof tagbuf, &qi);
+        if (wantThumb && qi.thumb_length) {
+            const qint64 off = qint64(qi.thumb_offset);
+            const qint64 len = qi.thumb_length;
+            result.data.resize(int(len));
+            if (!prefix.readAt(off, result.data.data(), len))
+                result.data.clear();
+            // A thumbnail must itself be a JPEG (the previous parser's rule)
+            if (result.data.size() < 2 || quint8(result.data[0]) != 0xFF
+                || quint8(result.data[1]) != 0xD8)
+                result.data.clear();
+        }
+        // parse= is the parser's own time: the callback reads happen inside
+        // exiflite_parse (and the thumbnail fetch), so their wall time is
+        // taken out again and reported as readx= — a Nikon header that needs
+        // 256 KB showed "parse=2-3ms" that was all disk.
+        result.parseUs = (timer.nsecsElapsed() - prefix.readNs) / 1000;
+        result.extraReadMs = prefix.readNs / 1000000;
     }
-    const int size = header.size();
-    if (size < 12)
-        return result;
 
-    const uchar* d = reinterpret_cast<const uchar*>(header.constData());
+    result.imageWidth  = int(qi.image_width);
+    result.imageHeight = int(qi.image_height);
+    if (qi.orientation)
+        result.orientation = qi.orientation;
+    result.extraReads = prefix.reads;
+    result.bytesRead  = prefix.bytes;
+    result.metaEndOffset = qint64(qi.meta_end);
+    result.sofOffset  = qint64(qi.sof_offset);
+    result.metaReason = qi.reason;
 
-    // Check JPEG SOI marker
-    if (d[0] != 0xFF || d[1] != 0xD8)
-        return result;
+    if (qi.state == EXIFLITE_NOT_JPEG)
+        return result;   // MetaState::None: the full reader decides
 
-    // Find APP1 (EXIF) marker
-    int pos = 2;
-    while (pos + 4 < size) {
-        if (d[pos] != 0xFF)
-            break;
-        const quint8 marker = d[pos + 1];
-        const int segLen = (d[pos + 2] << 8) | d[pos + 3];
-
-        if (marker == 0xE1) // APP1
-            break;
-
-        // Skip non-APP1 markers
-        if (marker == 0xDA) // SOS - start of scan, no more metadata
+    if (qi.state == EXIFLITE_COMPLETE) {
+        // The parser guarantees the raw values; the one thing it cannot
+        // judge is whether DateTimeOriginal is a date metadataFromTags
+        // accepts. If it is not, the full reader's CreateDate fallback would
+        // apply — which the fast path does not have, so hand over.
+        if (qi.date_time_original[0]
+            && !parseExifDateTime(QString::fromLatin1(qi.date_time_original)).isValid()) {
+            result.metaState = ExifThumbResult::MetaState::Incomplete;
+            result.metaReason = "DateTimeOriginal not a parseable date";
             return result;
-        pos += 2 + segLen;
-    }
-
-    if (pos + 10 >= size || d[pos] != 0xFF || d[pos + 1] != 0xE1)
-        return result;
-
-    const int app1Len = (d[pos + 2] << 8) | d[pos + 3];
-    const int app1Start = pos + 4; // after marker + length
-    const int app1End = qMin(pos + 2 + app1Len, size);
-
-    // Check "Exif\0\0" signature
-    if (app1Start + 6 >= app1End)
-        return result;
-    if (d[app1Start] != 'E' || d[app1Start+1] != 'x' || d[app1Start+2] != 'i' ||
-        d[app1Start+3] != 'f' || d[app1Start+4] != 0 || d[app1Start+5] != 0)
-        return result;
-
-    // TIFF header starts after "Exif\0\0"
-    const int tiffBase = app1Start + 6;
-    if (tiffBase + 8 >= app1End)
-        return result;
-
-    // Byte order
-    bool bigEndian;
-    if (d[tiffBase] == 'M' && d[tiffBase+1] == 'M')
-        bigEndian = true;
-    else if (d[tiffBase] == 'I' && d[tiffBase+1] == 'I')
-        bigEndian = false;
-    else
-        return result;
-
-    // TIFF magic 42
-    if (readU16(d + tiffBase + 2, bigEndian) != 42)
-        return result;
-
-    // Offset to IFD0
-    quint32 ifd0Offset = readU32(d + tiffBase + 4, bigEndian);
-    int ifdPos = tiffBase + static_cast<int>(ifd0Offset);
-    if (ifdPos + 2 >= app1End)
-        return result;
-
-    // Read IFD0 to find orientation tag (0x0112)
-    quint16 ifd0Count = readU16(d + ifdPos, bigEndian);
-    int ifd0EntryPos = ifdPos + 2;
-    for (int i = 0; i < ifd0Count && ifd0EntryPos + 12 <= app1End; ++i, ifd0EntryPos += 12) {
-        quint16 tag = readU16(d + ifd0EntryPos, bigEndian);
-        if (tag == 0x0112) { // Orientation
-            quint16 type = readU16(d + ifd0EntryPos + 2, bigEndian);
-            if (type == 3) // SHORT
-                result.orientation = readU16(d + ifd0EntryPos + 8, bigEndian);
-            else
-                result.orientation = static_cast<int>(readU32(d + ifd0EntryPos + 8, bigEndian));
-            break;
         }
-    }
-
-    ifdPos += 2 + ifd0Count * 12; // skip past IFD0 entries
-    if (ifdPos + 4 >= app1End)
-        return result;
-
-    // Next IFD offset (IFD1)
-    quint32 ifd1Offset = readU32(d + ifdPos, bigEndian);
-    if (ifd1Offset == 0)
-        return result; // no IFD1
-
-    int ifd1Pos = tiffBase + static_cast<int>(ifd1Offset);
-    if (ifd1Pos + 2 >= app1End)
-        return result;
-
-    quint16 ifd1Count = readU16(d + ifd1Pos, bigEndian);
-    ifd1Pos += 2;
-
-    quint32 thumbOffset = 0;
-    quint32 thumbLength = 0;
-    quint16 compression = 0;
-
-    for (int i = 0; i < ifd1Count && ifd1Pos + 12 <= app1End; ++i, ifd1Pos += 12) {
-        quint16 tag = readU16(d + ifd1Pos, bigEndian);
-        // A SHORT value sits left-aligned in the 4-byte field: reading it as
-        // LONG yields value << 16 in big-endian (MM) files, which made every
-        // MM thumbnail fail the compression check.
-        const quint16 type = readU16(d + ifd1Pos + 2, bigEndian);
-        quint32 value = (type == 3) ? readU16(d + ifd1Pos + 8, bigEndian)
-                                    : readU32(d + ifd1Pos + 8, bigEndian);
-
-        switch (tag) {
-        case 0x0103: compression = static_cast<quint16>(value); break; // Compression
-        case 0x0201: thumbOffset = value; break; // JPEGInterchangeFormat
-        case 0x0202: thumbLength = value; break; // JPEGInterchangeFormatLength
+        result.metaState = ExifThumbResult::MetaState::Complete;
+        if (qi.date_time_original[0])
+            result.metaTags.insert(QStringLiteral("DateTimeOriginal"),
+                                   {QString::fromLatin1(qi.date_time_original)});
+        if (qi.offset_time_original[0])
+            result.metaTags.insert(QStringLiteral("OffsetTimeOriginal"),
+                                   {QString::fromLatin1(qi.offset_time_original)});
+        const char* p = qi.tags;
+        if (qi.subject_count) {
+            result.metaTags.insert(QStringLiteral("Subject"), unpackTags(p, qi.subject_count));
+            for (int i = 0; i < qi.subject_count; ++i)
+                p += strlen(p) + 1;
         }
+        if (qi.keyword_count)
+            result.metaTags.insert(QStringLiteral("Keywords"), unpackTags(p, qi.keyword_count));
+        return result;
     }
 
-    // Only JPEG thumbnails (compression == 6)
-    if (compression != 6 || thumbOffset == 0 || thumbLength == 0)
-        return result;
-
-    const int absOffset = tiffBase + static_cast<int>(thumbOffset);
-    const int absEnd = absOffset + static_cast<int>(thumbLength);
-    if (absOffset < 0 || absEnd > app1End || absEnd > size)
-        return result;
-
-    // Verify it starts with JPEG SOI
-    if (d[absOffset] != 0xFF || d[absOffset+1] != 0xD8)
-        return result;
-
-    result.data = header.mid(absOffset, static_cast<int>(thumbLength));
-    // Full-image dimensions were parsed by parseSofDimensions() while the
-    // file was open (SOF usually sits beyond the 64 KB header).
-
+    result.metaState = ExifThumbResult::MetaState::Incomplete;
     return result;
+}
+
+} // namespace
+
+ExifThumbResult extractExifThumbnail(const QString& filePath, bool urgent)
+{
+    return readExif(filePath, urgent, true);
+}
+
+ExifThumbResult extractExifMetadata(const QString& filePath, bool urgent)
+{
+    return readExif(filePath, urgent, false);
 }

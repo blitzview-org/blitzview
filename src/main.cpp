@@ -8,7 +8,8 @@
 #include <QtGlobal>
 #include "AppSettings.h"
 #include "AppShutdown.h"
-#include "ExifToolService.h"
+#include "MetadataCache.h"
+#include "MetadataService.h"
 #include "MainWindow.h"
 #include "SlideTrace.h"
 
@@ -102,15 +103,19 @@ int main(int argc, char* argv[])
     }
 
     // Quit handling for everything that outlives a single window: the
-    // exiftool daemon dies here (while the event loop is still alive, and
-    // exactly once even with several windows open), and the cache-maintenance
+    // metadata service (lexiftool sessions and their workers) shuts down here
+    // (while the event loop is still alive, and exactly once even with
+    // several windows open), and the cache-maintenance
     // jobs on the global thread pool learn to bail out — Qt waits for that
     // pool in ~QCoreApplication, which is what kept the process alive for a
     // long time after the last window closed.
     QObject::connect(&app, &QApplication::aboutToQuit, []() {
         TRACE_SLIDE("shutdown aboutToQuit");
         setAppShuttingDown();
-        ExifToolService::instance().shutdown();
+        MetadataService::instance().shutdown();
+        // The service's workers are done putting; write the coalesced
+        // .bvm queue before the process goes away.
+        MetadataCache::instance().flushNow();
     });
 
     MainWindow w(initialDirs);

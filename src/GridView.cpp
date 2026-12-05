@@ -185,6 +185,8 @@ GridView::GridView(QWidget* parent) : QAbstractScrollArea(parent)
     connect(verticalScrollBar(), &QScrollBar::valueChanged, this, [this](int value) {
         const int fromPx = m_lastScrollPx;
         m_lastScrollPx = value;
+        if (!m_anchoringScroll)
+            m_scrolledSinceResort = true;   // see applyReorderState
         const bool userAction = m_scrollBarAction;
         m_scrollBarAction = false;
         if (!m_inSmoothScroll) {
@@ -266,6 +268,11 @@ void GridView::setSourceModel(MediaModel* model)
         viewport()->update();
         updateVisibleRange();
     });
+    // Metadata re-sort: same rows, new order — no reset (see applyReorderState)
+    connect(m_sourceModel, &QAbstractItemModel::layoutAboutToBeChanged, this,
+            [this]() { captureReorderState(); });
+    connect(m_sourceModel, &QAbstractItemModel::layoutChanged, this,
+            [this]() { applyReorderState(); });
     connect(m_sourceModel, &QAbstractItemModel::dataChanged, this,
             [this](const QModelIndex& topLeft, const QModelIndex& bottomRight,
                    const QList<int>&) {
@@ -1197,9 +1204,28 @@ void GridView::paintEvent(QPaintEvent* event)
     const char* paintBranch = "static";
     auto tracePaint = [&]() {
         const qint64 ms = paintTimer.elapsed();
-        if (whiteCells > 0 || paintedCells == 0 || ms > 20)
+        m_lastWhiteCells = whiteCells;
+        // Page-completion trace ("page complete" trace line): the first
+        // paint of the tracked range with no white cells at all is the
+        // moment the page actually finished filling — the regular paint
+        // diagnostics never log it (white == 0, usually fast), so it would
+        // otherwise be invisible. Reported once per range.
+        const bool completing = slideTraceEnabled() && m_sourceModel
+            && m_pageRangeFirst >= 0 && !m_pageCompletionReported
+            && whiteCells == 0 && paintedCells > 0;
+        if (whiteCells > 0 || paintedCells == 0 || ms > 20 || completing)
             TRACE_SLIDE("paint %s cells=%d white=%d dur=%lldms",
                         paintBranch, paintedCells, whiteCells, ms);
+        if (completing) {
+            m_pageCompletionReported = true;
+            const qint64 sinceMs = m_sourceModel->visibleRangeChangedMs();
+            const char* kind = m_sourceModel->lastWaveKind();
+            TRACE_SLIDE("page complete rows=%d..%d cells=%d after=%lldms (since %s)",
+                        m_pageRangeFirst, m_pageRangeLast, paintedCells,
+                        (long long)sinceMs, kind);
+            m_sourceModel->reportPageComplete(m_pageRangeFirst, m_pageRangeLast,
+                                              paintedCells, sinceMs);
+        }
     };
     auto countCell = [&](const QModelIndex& mi) {
         ++paintedCells;
@@ -2052,10 +2078,128 @@ int GridView::rowForPath(const QString& path) const
 {
     if (!m_sourceModel || path.isEmpty())
         return -1;
-    for (int r = 0; r < m_sourceModel->rowCount(); ++r)
-        if (m_sourceModel->item(r).filePath == path)
-            return r;
-    return -1;
+    return m_sourceModel->rowOf(path);
+}
+
+void GridView::captureReorderState()
+{
+    m_reorder = ReorderState{};
+    if (!m_sourceModel)
+        return;
+    const int count = m_sourceModel->rowCount();
+    auto pathOf = [&](int r) {
+        return r >= 0 && r < count ? m_sourceModel->item(r).filePath : QString();
+    };
+    const int first = qMax(0, m_visibleItemFirst);
+    const int last = qMin(count - 1, m_visibleItemLast);
+    for (int i = first; i <= last; ++i)
+        m_reorder.visible.append({pathOf(i), i});
+    for (int r : std::as_const(m_selected))
+        if (r >= 0 && r < count)
+            m_reorder.selectedPaths.insert(pathOf(r));
+    m_reorder.hoverPath        = pathOf(m_hoverIndex);
+    m_reorder.pendingClickPath = pathOf(m_pendingClickIndex);
+    m_reorder.ctrlPressPath    = pathOf(m_ctrlPressIndex);
+    m_reorder.dragStartPath    = pathOf(m_dragStartIndex);
+    m_reorder.zoomPinPath      = pathOf(m_zoomPinItem);
+}
+
+void GridView::applyReorderState()
+{
+    if (!m_sourceModel)
+        return;
+    const ReorderState st = std::move(m_reorder);
+    m_reorder = ReorderState{};
+    auto rowOf = [&](const QString& p) { return p.isEmpty() ? -1 : m_sourceModel->rowOf(p); };
+
+    // Row-indexed state follows the files
+    QSet<int> selected;
+    for (const QString& p : st.selectedPaths)
+        if (const int r = rowOf(p); r >= 0)
+            selected.insert(r);
+    m_selected = selected;   // same files, no selectionChanged: the list remaps its own
+    if (m_pendingClickIndex >= 0) m_pendingClickIndex = rowOf(st.pendingClickPath);
+    if (m_ctrlPressIndex >= 0)    m_ctrlPressIndex    = rowOf(st.ctrlPressPath);
+    if (m_dragStartIndex >= 0)    m_dragStartIndex    = rowOf(st.dragStartPath);
+    if (m_zoomPinItem >= 0)       m_zoomPinItem       = rowOf(st.zoomPinPath);
+    m_externalFocusRow = rowOf(m_externalFocusPath);
+
+    // Viewport anchor: the first visible item (top-left onwards) whose sort
+    // key did NOT change keeps its screen position — one that just received
+    // its capture time may have jumped far away, and chasing it would show
+    // a different region. Fallback: the top-left item itself.
+    const QSet<QString>& moved = m_sourceModel->reorderedPaths();
+    int anchorOld = -1, anchorNew = -1;
+    for (int pass = 0; pass < 2 && anchorOld < 0; ++pass) {
+        for (const auto& [path, oldIdx] : st.visible) {
+            if (pass == 0 && moved.contains(path))
+                continue;
+            const int r = rowOf(path);
+            if (r < 0)
+                continue;
+            anchorOld = oldIdx;
+            anchorNew = r;
+            break;
+        }
+    }
+    const bool frozenGeometry = m_zoomGestureActive || m_panelSlideActive
+        || (m_reflowAnim && m_reflowAnim->state() == QAbstractAnimation::Running)
+        || (m_vpGlide && m_vpGlide->state() == QAbstractAnimation::Running);
+    const bool userScrolling = m_scrolledSinceResort || verticalScrollBar()->isSliderDown();
+    // Hidden behind the list view: its range is not what is on screen, and
+    // a wave for it would compete with the list's (the reset path has the
+    // same gap; the list re-syncs on show)
+    const bool shown = isVisible();
+    if (anchorOld >= 0 && !frozenGeometry && !userScrolling && shown) {
+        const int cols = qMax(1, columns());
+        const int cellH = qMax(1, cellSize().height());
+        const int from = verticalScrollBar()->value();
+        const int oldVirt = anchorOld + m_gridOffset;
+        // Same CELL, not just the same row: the column alignment lives in
+        // m_gridOffset (leading empty cells before item 0), so the offset
+        // that puts the anchor's new index into its old column keeps it
+        // exactly in place — except at the list start, where a growing
+        // offset would show blank leading cells in the first row; there
+        // the row suffices.
+        if (from > 0)
+            m_gridOffset = ((oldVirt - anchorNew) % cols + cols) % cols;
+        const int rowDelta = (anchorNew + m_gridOffset) / cols - oldVirt / cols;
+        // The guard covers the WHOLE anchoring sequence: updateScrollBarRange
+        // may clamp the value (the list shrank at the end) and emit
+        // valueChanged too, and that is the anchoring's doing, not a scroll
+        // of the user's — otherwise m_scrolledSinceResort would be set here
+        // and the next re-sort run without an anchor.
+        m_anchoringScroll = true;
+        updateScrollBarRange();   // the offset may add a row to the range
+        const int to = qBound(0, from + rowDelta * cellH, verticalScrollBar()->maximum());
+        if (to != verticalScrollBar()->value())
+            verticalScrollBar()->setValue(to);
+        m_anchoringScroll = false;
+        TRACE_SLIDE("grid re-sort anchor item %d -> %d rowDelta=%d offset=%d px %d -> %d",
+                    anchorOld, anchorNew, rowDelta, m_gridOffset, from,
+                    verticalScrollBar()->value());
+    } else if (shown) {
+        TRACE_SLIDE("grid re-sort no anchor (visible=%d frozen=%d scrolled=%d)",
+                    int(st.visible.size()), int(frozenGeometry), int(userScrolling));
+    }
+    m_scrolledSinceResort = false;
+
+    // Hover: the frame belongs to the cursor position (the item under it may
+    // be another file now), except where it is deliberately held on a file
+    // — frozen after a zoom, open context menu, suspended transitions.
+    if (m_hoverIndex >= 0) {
+        const QPoint vp = viewport()->mapFromGlobal(QCursor::pos());
+        if (m_hoverFrozen || m_contextMenuOpen || hoverSuspended()
+            || !viewport()->rect().contains(vp))
+            m_hoverIndex = rowOf(st.hoverPath);
+        else
+            m_hoverIndex = QApplication::activeModalWidget() ? -1 : indexAtPoint(vp);
+    }
+    m_lastFocusRow = -2;   // same row may be a different file now
+    emitFocusChange();
+    viewport()->update();
+    if (shown)
+        updateVisibleRange();
 }
 
 void GridView::updateHover(const QPoint& viewportPos)
@@ -2490,6 +2634,31 @@ void GridView::dropEvent(QDropEvent* event)
         emit filesDropped();
 }
 
+// Page-completion trace (BLITZVIEW_TRACE_SLIDE, "page complete" trace line).
+// updateVisibleRange() calls this with the just-computed range BEFORE it
+// reaches the model, so m_sourceModel->visibleRangeChangedMs() still times
+// the range we are LEAVING: a changed range whose completion paintEvent
+// never got to report (m_lastWhiteCells > 0) is an abandoned page, reported
+// once here. The new range then starts timing from zero completion state.
+void GridView::trackPageRangeChange(int firstItem, int lastItem)
+{
+    if (!slideTraceEnabled() || !m_sourceModel)
+        return;
+    if (firstItem == m_pageRangeFirst && lastItem == m_pageRangeLast)
+        return;
+    if (m_pageRangeFirst >= 0 && !m_pageCompletionReported && m_lastWhiteCells > 0) {
+        const qint64 sinceMs = m_sourceModel->visibleRangeChangedMs();
+        TRACE_SLIDE("page incomplete rows=%d..%d white=%d after=%lldms",
+                    m_pageRangeFirst, m_pageRangeLast, m_lastWhiteCells,
+                    (long long)sinceMs);
+        m_sourceModel->reportPageIncomplete(m_pageRangeFirst, m_pageRangeLast,
+                                            m_lastWhiteCells, sinceMs);
+    }
+    m_pageRangeFirst = firstItem;
+    m_pageRangeLast = lastItem;
+    m_pageCompletionReported = false;
+}
+
 void GridView::updateVisibleRange()
 {
     if (!m_sourceModel)
@@ -2515,6 +2684,7 @@ void GridView::updateVisibleRange()
             int(std::ceil((rowHi * p.foldW - p.basePx) / p.cellW)));
         m_visibleItemFirst = firstItem;
         m_visibleItemLast  = qMax(firstItem, lastItem);
+        trackPageRangeChange(m_visibleItemFirst, m_visibleItemLast);
         m_sourceModel->setVisibleRows(m_visibleItemFirst, m_visibleItemLast);
         return;
     }
@@ -2531,6 +2701,7 @@ void GridView::updateVisibleRange()
     const int lastItem = qMin(count - 1, lastVirtual - m_gridOffset);
     m_visibleItemFirst = firstItem;
     m_visibleItemLast  = lastItem;
+    trackPageRangeChange(firstItem, lastItem);
     m_sourceModel->setVisibleRows(firstItem, lastItem);
 }
 

@@ -147,6 +147,73 @@ void TableView::setSourceModel(MediaModel* model)
     connect(m_proxy, &QAbstractItemModel::modelReset, this, [this]() {
         onScrolled(verticalScrollBar()->value());
     });
+    // Metadata re-sort: anchor the viewport by content (see ReorderState)
+    connect(m_proxy, &QAbstractItemModel::layoutAboutToBeChanged, this, [this]() {
+        m_reorder = ReorderState{};
+        if (!isVisible())
+            return;
+        const int rows = m_proxy->rowCount();
+        const int rowH = qMax(1, verticalHeader()->defaultSectionSize());
+        const QModelIndex first = indexAt(viewport()->rect().topLeft());
+        int row = first.isValid() ? first.row() : PaddedListProxy::kPadRows;
+        for (int n = 0; n < viewport()->height() / rowH + 2 && row < rows; ++row) {
+            if (m_proxy->isPadRow(row))
+                continue;
+            const QModelIndex src = m_proxy->mapToSource(m_proxy->index(row, 0));
+            if (!src.isValid())
+                continue;
+            m_reorder.visible.append({m_sourceModel->item(src.row()).filePath,
+                                      rowViewportPosition(row)});
+            ++n;
+        }
+        if (m_hoverRow >= 0 && !m_proxy->isPadRow(m_hoverRow)) {
+            const QModelIndex src = m_proxy->mapToSource(m_proxy->index(m_hoverRow, 0));
+            if (src.isValid())
+                m_reorder.hoverPath = m_sourceModel->item(src.row()).filePath;
+        }
+    });
+    connect(m_proxy, &QAbstractItemModel::layoutChanged, this, [this]() {
+        const ReorderState st = std::move(m_reorder);
+        m_reorder = ReorderState{};
+        auto proxyRowOf = [&](const QString& path) {
+            const int src = path.isEmpty() ? -1 : m_sourceModel->rowOf(path);
+            return src < 0 ? -1 : m_proxy->mapFromSource(m_sourceModel->index(src, 0)).row();
+        };
+        // First visible row whose key did not change keeps its viewport y;
+        // fallback: the top row itself. Not while the handle is dragged.
+        if (!st.visible.isEmpty() && !verticalScrollBar()->isSliderDown()) {
+            const QSet<QString>& moved = m_sourceModel->reorderedPaths();
+            int anchorRow = -1, anchorY = 0;
+            for (int pass = 0; pass < 2 && anchorRow < 0; ++pass) {
+                for (const auto& [path, y] : st.visible) {
+                    if (pass == 0 && moved.contains(path))
+                        continue;
+                    const int r = proxyRowOf(path);
+                    if (r < 0)
+                        continue;
+                    anchorRow = r;
+                    anchorY = y;
+                    break;
+                }
+            }
+            if (anchorRow >= 0) {
+                const int from = verticalScrollBar()->value();
+                const int delta = rowViewportPosition(anchorRow) - anchorY;
+                m_inScrollUpdate = true;
+                verticalScrollBar()->setValue(from + delta);
+                m_inScrollUpdate = false;
+                TRACE_SLIDE("list re-sort anchor row=%d delta=%d px %d -> %d", anchorRow,
+                            delta, from, verticalScrollBar()->value());
+            }
+        }
+        if (m_hoverRow >= 0) {
+            const int r = proxyRowOf(st.hoverPath);
+            m_hoverRow = -1;            // force the emit: same row, other file
+            setHoverRow(r);
+        }
+        viewport()->update();
+        onScrolled(verticalScrollBar()->value());
+    });
     connect(selectionModel(), &QItemSelectionModel::selectionChanged, this,
             [this](const QItemSelection&, const QItemSelection&) {
         if (m_applyingSelection)

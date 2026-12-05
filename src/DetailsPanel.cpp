@@ -1,5 +1,5 @@
 #include "DetailsPanel.h"
-#include "ExifToolService.h"
+#include "MetadataService.h"
 #include "MediaItem.h"
 #include "MetadataCache.h"
 #include "ThumbnailCache.h"
@@ -60,7 +60,7 @@ DetailsPanel::DetailsPanel(QWidget* parent) : QWidget(parent)
     m_modified   = addRow(form, tr("Modified:"));
     m_tags       = addRow(form, tr("Tags:"));
 
-    connect(&ExifToolService::instance(), &ExifToolService::metadataReady,
+    connect(&MetadataService::instance(), &MetadataService::metadataReady,
             this, &DetailsPanel::refreshMetadata);
 
     clearItem();
@@ -97,7 +97,7 @@ void DetailsPanel::showItem(const MediaItem& item)
 
     // Capture time and tags come from the metadata pipeline. Missing entry:
     // show placeholders and ask for a priority read — refreshMetadata fills
-    // them in as soon as the daemon answers.
+    // them in as soon as the metadata service answers.
     if (auto meta = MetadataCache::instance().peek(item.filePath)) {
         m_taken->setFullText(formatDateTime(locale, meta->taken));
         m_tags->setFullText(meta->tags.isEmpty()
@@ -105,7 +105,7 @@ void DetailsPanel::showItem(const MediaItem& item)
     } else {
         m_taken->setFullText(kEmpty);
         m_tags->setFullText(kEmpty);
-        ExifToolService::instance().requestNow(item.filePath);
+        MetadataService::instance().requestNow(item.filePath);
     }
 }
 

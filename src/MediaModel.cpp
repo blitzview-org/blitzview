@@ -2,7 +2,7 @@
 #include "ThumbnailLoader.h"
 #include "ThumbnailCache.h"
 #include "ThumbnailDiskCache.h"
-#include "ExifToolService.h"
+#include "MetadataService.h"
 #include "MetadataCache.h"
 #include "SlideTrace.h"
 
@@ -34,6 +34,21 @@
 static const QSet<QString> VIDEO_EXT = {
     "mp4","mkv","avi","mov","webm"
 };
+
+// Visible-wave delivery batching (see MediaModel::handleThumbnailReady).
+// kThumbDeliverMs: how long completed wave items are held at most before
+// they are painted together — the cadence a cold page fills in. 200 ms is
+// a starting point (150–250 are all reasonable); lower paints sooner but in
+// more, smaller steps, higher gives bigger top-down blocks at the price of
+// a longer first wait. kThumbFirstDeliverMs is the hold of a wave's FIRST
+// batch only: the user is looking at a white page right after the scroll
+// stop, so the first block of thumbnails goes out sooner (the batch is
+// smaller, the perceived response faster); every further batch waits the
+// full cadence. A wave smaller than kThumbBatchMinItems is not batched at
+// all: a handful of items is painted as it arrives.
+static constexpr int kThumbDeliverMs = 200;
+static constexpr int kThumbFirstDeliverMs = 120;
+static constexpr int kThumbBatchMinItems = 10;
 
 // Recognised image extensions are whatever the Qt image plugins present at
 // runtime can actually decode -- QImageReader is asked instead of a list being
@@ -90,14 +105,42 @@ MediaModel::MediaModel(QObject* parent) : QAbstractTableModel(parent)
     m_loader->setThumbnailSize(m_thumbSize);
     connect(m_loader, &ThumbnailLoader::thumbnailReady,
             this,     &MediaModel::onThumbnailReady);
+    connect(m_loader, &ThumbnailLoader::waveThumbnailReady,
+            this,     &MediaModel::onWaveThumbnailReady);
+    // Emitted from worker threads under the loader mutex: QUEUED, and it
+    // is posted after the wave's last waveThumbnailReady (ThumbnailLoader.h).
+    connect(m_loader, &ThumbnailLoader::urgentWaveDone,
+            this,     &MediaModel::onUrgentWaveDone, Qt::QueuedConnection);
     connect(m_loader, &ThumbnailLoader::thumbnailFailed,
             this,     &MediaModel::onThumbnailFailed);
-    connect(&ExifToolService::instance(), &ExifToolService::metadataReady,
+    connect(&MetadataService::instance(), &MetadataService::metadataReady,
             this,     &MediaModel::onMetadataReady);
+    connect(&MetadataService::instance(), &MetadataService::readBatchFinished,
+            this,     &MediaModel::onMetadataBatchFinished);
+
+    // Coalesced metadata re-sort (see maybeResort)
+    m_resortTimer = new QTimer(this);
+    m_resortTimer->setSingleShot(true);
+    m_resortTimer->setInterval(kResortCoalesceMs);
+    connect(m_resortTimer, &QTimer::timeout, this, [this]() {
+        if (resortNeeded())
+            resortNow();
+        else
+            m_resortChanged.clear();
+    });
+
+    // Bounded wait for metadata after a scan (see onScanFinished)
+    m_metaSettleTimer = new QTimer(this);
+    m_metaSettleTimer->setSingleShot(true);
+    m_metaSettleTimer->setInterval(kMetaSettleMs);
+    connect(m_metaSettleTimer, &QTimer::timeout, this, [this]() {
+        if (m_heldScan)
+            releaseHeldScan("expired");
+    });
 
     m_scrollDebounce = new QTimer(this);
     m_scrollDebounce->setSingleShot(true);
-    m_scrollDebounce->setInterval(60);
+    m_scrollDebounce->setInterval(kScrollSettleMs);
     connect(m_scrollDebounce, &QTimer::timeout,
             this,             &MediaModel::onScrollDebounced);
 
@@ -126,6 +169,14 @@ MediaModel::MediaModel(QObject* parent) : QAbstractTableModel(parent)
     connect(m_readyCoalesce, &QTimer::timeout,
             this,            &MediaModel::flushThumbnailReady);
 
+    // Visible-wave batch (header): held items go out at the latest this
+    // long after the first of them arrived.
+    m_waveDeliver = new QTimer(this);
+    m_waveDeliver->setSingleShot(true);
+    m_waveDeliver->setInterval(kThumbDeliverMs);
+    connect(m_waveDeliver, &QTimer::timeout,
+            this,          &MediaModel::deliverWaveBatch);
+
     // Directory watches are registered in time-boxed slices — see
     // rebuildDirectoryWatches for why they cannot go in one call.
     m_watchAddTimer = new QTimer(this);
@@ -135,10 +186,13 @@ MediaModel::MediaModel(QObject* parent) : QAbstractTableModel(parent)
             this,            &MediaModel::addPendingWatches);
 
     // Tag filters depend on asynchronously arriving metadata — re-evaluate
-    // shortly after new batches land instead of resetting per batch
+    // at most every kResortCoalesceMs instead of resetting per batch. A
+    // THROTTLE (started only while not running), not a debounce: batches
+    // land every ~100 ms for the whole read, and a restarted debounce never
+    // fired until the last one.
     m_refilterDebounce = new QTimer(this);
     m_refilterDebounce->setSingleShot(true);
-    m_refilterDebounce->setInterval(300);
+    m_refilterDebounce->setInterval(kResortCoalesceMs);
     connect(m_refilterDebounce, &QTimer::timeout, this, [this]() {
         if (!m_filterTags.isEmpty())
             applyFilter();
@@ -177,7 +231,11 @@ void MediaModel::cancelBackgroundWork()
     m_pendingWatchAdds.clear();
     m_refilterDebounce->stop();
     m_syncDebounce->stop();
-    m_readyPending.clear();
+    m_resortTimer->stop();
+    m_metaSettleTimer->stop();
+    m_heldScan.reset();
+    m_heldIndex.clear();
+    clearReadyState();
 
     m_loader->cancelAll();
     m_decodePool.clear();
@@ -388,6 +446,10 @@ void MediaModel::sort(int column, Qt::SortOrder order)
 {
     m_sortColumn = column;
     m_sortOrder  = order;
+    // Whatever a pending metadata re-sort wanted to fix is sorted now
+    m_resortTimer->stop();
+    m_resortChanged.clear();
+    m_resortChangedCount = 0;
 
     if (m_items.isEmpty()) return;
 
@@ -429,7 +491,7 @@ void MediaModel::loadDirectories(const QStringList& paths, bool recursive)
     m_decodedCache.clear();
     m_displaySizes.clear();
     m_decodePending.clear();
-    m_readyPending.clear();
+    clearReadyState();
     m_unloadedCount = 0;
     m_visiblePriorityActive = false;
     m_visiblePriorityFirst = -1;
@@ -442,7 +504,24 @@ void MediaModel::loadDirectories(const QStringList& paths, bool recursive)
     }
     m_loader->cancelAll();
     m_backgroundPrefetch->stop();
+    // A held scan or pending re-sort belongs to the previous list
+    m_metaSettleTimer->stop();
+    m_heldScan.reset();
+    m_heldIndex.clear();
+    m_resortTimer->stop();
+    m_resortChanged.clear();
+    m_resortChangedCount = 0;
+    m_rowsReordered = false;
+    const QStringList staleReads(m_metaOutstanding.cbegin(), m_metaOutstanding.cend());
+    setMetadataOutstanding({});
     endResetModel();
+
+    // The previous list's unanswered reads: whatever the service has not
+    // batched yet is dropped so the new folder's reads do not wait behind
+    // them (in-flight batches run on; their results no longer match an
+    // outstanding path here and change nothing — see metadataArrived).
+    if (!staleReads.isEmpty())
+        MetadataService::instance().dropQueued(staleReads);
 
     emit loadingFinished(0);
     emit scanningStarted();
@@ -539,7 +618,7 @@ void MediaModel::loadDirectories(const QStringList& recursive, const QStringList
     m_decodedCache.clear();
     m_displaySizes.clear();
     m_decodePending.clear();
-    m_readyPending.clear();
+    clearReadyState();
     m_unloadedCount = 0;
     m_visiblePriorityActive = false;
     m_visiblePriorityFirst = -1;
@@ -552,7 +631,24 @@ void MediaModel::loadDirectories(const QStringList& recursive, const QStringList
     }
     m_loader->cancelAll();
     m_backgroundPrefetch->stop();
+    // A held scan or pending re-sort belongs to the previous list
+    m_metaSettleTimer->stop();
+    m_heldScan.reset();
+    m_heldIndex.clear();
+    m_resortTimer->stop();
+    m_resortChanged.clear();
+    m_resortChangedCount = 0;
+    m_rowsReordered = false;
+    const QStringList staleReads(m_metaOutstanding.cbegin(), m_metaOutstanding.cend());
+    setMetadataOutstanding({});
     endResetModel();
+
+    // The previous list's unanswered reads: whatever the service has not
+    // batched yet is dropped so the new folder's reads do not wait behind
+    // them (in-flight batches run on; their results no longer match an
+    // outstanding path here and change nothing — see metadataArrived).
+    if (!staleReads.isEmpty())
+        MetadataService::instance().dropQueued(staleReads);
 
     emit loadingFinished(0);
     emit scanningStarted();
@@ -630,6 +726,65 @@ void MediaModel::onScanFinished()
         return;
 
     MediaScanResult result = m_scanWatcher->result();
+
+    // Bounded wait: when the view depends on metadata (sort by Taken, tag
+    // filter), hold the scan while the prime warms MetadataCache from disk
+    // — a warm cache answers within the window and the view appears sorted
+    // once, with no re-sort and no visible reload churn; a cold one lets the
+    // timer expire and the view appears with mtime stand-ins as before.
+    // Sorted by name etc. nothing is held: the first wave timing is as it
+    // was.
+    if (viewDependsOnMetadata() && !result.items.isEmpty()) {
+        m_heldScan = std::move(result);
+        m_heldIndex.clear();
+        m_heldIndex.reserve(m_heldScan->items.size());
+        QStringList paths;
+        paths.reserve(m_heldScan->items.size());
+        for (int i = 0; i < m_heldScan->items.size(); ++i) {
+            m_heldIndex.insert(m_heldScan->items.at(i).filePath, i);
+            paths.append(m_heldScan->items.at(i).filePath);
+        }
+        TRACE_SLIDE("scan hold n=%d (%s) max=%dms", int(paths.size()),
+                    m_sortColumn == Col_Taken ? "sort=taken" : "filter=tags",
+                    kMetaSettleMs);
+        m_heldSince.start();
+        m_metaSettleTimer->start();
+        primeMetadataAsync(paths);
+        return;
+    }
+    applyScan(std::move(result));
+}
+
+bool MediaModel::viewDependsOnMetadata() const
+{
+    return m_sortColumn == Col_Taken || !m_filterTags.isEmpty();
+}
+
+void MediaModel::releaseHeldScan(const char* reason)
+{
+    if (!m_heldScan)
+        return;
+    m_metaSettleTimer->stop();
+    MediaScanResult result = std::move(*m_heldScan);
+    m_heldScan.reset();
+    m_heldIndex.clear();
+    TRACE_SLIDE("scan hold release reason=%s after=%lldms outstanding=%d", reason,
+                (long long)m_heldSince.elapsed(), int(m_metaOutstanding.size()));
+    // Everything the prime and the batches delivered so far is in the
+    // cache; the held items carry what arrived while holding, the rest is
+    // read here (applyScan's items come straight from the scan)
+    for (MediaItem& item : result.items) {
+        if (auto meta = MetadataCache::instance().peek(item.filePath)) {
+            if (meta->taken.isValid())
+                item.takenDate = meta->taken;
+            item.tags = meta->tags;
+        }
+    }
+    applyScan(std::move(result));
+}
+
+void MediaModel::applyScan(MediaScanResult&& result)
+{
     const qint64 tApply = slideTraceMs();
 
     resetPriorityLoadingState();
@@ -660,6 +815,8 @@ void MediaModel::onScanFinished()
     }
     sortItemsInPlace();
     rebuildRowIndex();
+    m_visibleRangeChanged.invalidate();   // first wave of the new list: immediate
+    m_scrollSettlePending = false;
     endResetModel();
     TRACE_SLIDE("scan apply n=%d dur=%lldms", int(m_items.size()),
                 (long long)(slideTraceMs() - tApply));
@@ -681,7 +838,15 @@ void MediaModel::onScanFinished()
 
     if (!m_items.isEmpty()) {
         m_backgroundPrefetch->start();
-        primeMetadataAsync();
+        // A held scan was primed before the hold; its prime (or its misses)
+        // may still be running — only a fresh list needs the prime now
+        if (m_metaPrimeGeneration != m_scanGeneration) {
+            QStringList paths;
+            paths.reserve(m_items.size());
+            for (const MediaItem& item : std::as_const(m_items))
+                paths.append(item.filePath);
+            primeMetadataAsync(paths);
+        }
     }
 }
 
@@ -783,7 +948,7 @@ QStringList MediaModel::tagsInDirectory() const
     return out;
 }
 
-void MediaModel::primeMetadataAsync()
+void MediaModel::primeMetadataAsync(const QStringList& primePaths)
 {
     if (!m_metaPrimeWatcher) {
         m_metaPrimeWatcher = new QFutureWatcher<QStringList>(this);
@@ -797,34 +962,60 @@ void MediaModel::primeMetadataAsync()
 
             // A new directory was loaded while priming: redo for the new list
             if (m_metaPrimeGeneration != m_scanGeneration) {
-                primeMetadataAsync();
+                QStringList paths;
+                if (m_heldScan) {
+                    paths.reserve(m_heldScan->items.size());
+                    for (const MediaItem& item : std::as_const(m_heldScan->items))
+                        paths.append(item.filePath);
+                } else {
+                    paths.reserve(m_items.size());
+                    for (const MediaItem& item : std::as_const(m_items))
+                        paths.append(item.filePath);
+                }
+                if (!paths.isEmpty())
+                    primeMetadataAsync(paths);
                 return;
             }
 
-            // Apply everything the disk cache had; queue the misses
-            for (int i = 0; i < m_items.size(); ++i) {
-                if (auto meta = MetadataCache::instance().peek(m_items.at(i).filePath)) {
-                    m_items[i].takenDate = meta->taken;
-                    m_items[i].tags = meta->tags;
+            const QStringList misses = m_metaPrimeWatcher->result();
+            TRACE_SLIDE("metadata prime misses n=%d", int(misses.size()));
+            setMetadataOutstanding(misses);
+
+            if (m_heldScan) {
+                // releaseHeldScan reads the cache into the items itself.
+                // Nothing missing: the view appears fully sorted right now.
+                // Otherwise keep holding until the batches answer or the
+                // window expires (onMetadataReady / m_metaSettleTimer).
+                if (misses.isEmpty())
+                    releaseHeldScan("complete");
+            } else {
+                // Apply everything the disk cache had
+                for (int i = 0; i < m_items.size(); ++i) {
+                    if (auto meta = MetadataCache::instance().peek(m_items.at(i).filePath)) {
+                        if (m_items[i].takenDate != meta->taken)
+                            noteTakenChanged(m_items.at(i).filePath);
+                        m_items[i].takenDate = meta->taken;
+                        m_items[i].tags = meta->tags;
+                    }
+                }
+                if (!m_items.isEmpty()) {
+                    emit dataChanged(index(0, Col_Taken),
+                                     index(m_items.size() - 1, Col_Taken));
+                    maybeResort();
                 }
             }
-            if (!m_items.isEmpty()) {
-                emit dataChanged(index(0, Col_Taken),
-                                 index(m_items.size() - 1, Col_Taken));
-                if (m_sortColumn == Col_Taken)
-                    sort(m_sortColumn, m_sortOrder);
-            }
-            ExifToolService::instance().request(m_metaPrimeWatcher->result());
+            // Misses go to the service at once. Its own JPEG fast path
+            // (exiflite, metadata only) is cheaper than the loader's EXIF
+            // stage and both skip cached paths, so there is nothing to wait
+            // for — the 2 s deferral that used to hold JPEG/video misses
+            // back for the loader only delayed the Taken sort.
+            MetadataService::instance().request(misses);
         });
     }
     if (m_metaPrimeWatcher->isRunning())
         return;  // finished handler re-triggers if the generation moved on
 
-    QStringList paths;
-    paths.reserve(m_items.size());
-    for (const MediaItem& item : std::as_const(m_items))
-        paths.append(item.filePath);
-
+    const QStringList paths = primePaths;
     m_metaPrimeGeneration = m_scanGeneration;
     m_metaPrimeWatcher->setFuture(QtConcurrent::run(
         [paths]() -> QStringList {
@@ -839,8 +1030,23 @@ void MediaModel::primeMetadataAsync()
 
 void MediaModel::onMetadataReady(const QStringList& filePaths)
 {
-    // An active tag filter may match differently now
-    if (!m_filterTags.isEmpty())
+    const bool completed = metadataArrived(filePaths);
+
+    if (m_heldScan) {
+        // Still holding the scan: the items are read from the cache on
+        // release; only the "everything arrived" exit matters here — and
+        // only when THIS notification emptied the current load's
+        // outstanding set (metadataArrived). Before the prime has set that
+        // set it is empty too, and a late batch of the PREVIOUS folder
+        // would otherwise release the hold onto a cold cache.
+        if (completed)
+            releaseHeldScan("complete");
+        return;
+    }
+
+    // An active tag filter may match differently now — throttled, see the
+    // constructor
+    if (!m_filterTags.isEmpty() && !m_refilterDebounce->isActive())
         m_refilterDebounce->start();
 
     QList<int> changedRows;
@@ -849,6 +1055,8 @@ void MediaModel::onMetadataReady(const QStringList& filePaths)
         if (row < 0)
             continue;
         if (auto meta = MetadataCache::instance().peek(fp)) {
+            if (m_items[row].takenDate != meta->taken)
+                noteTakenChanged(fp);
             m_items[row].takenDate = meta->taken;
             m_items[row].tags = meta->tags;
             changedRows.append(row);
@@ -857,15 +1065,143 @@ void MediaModel::onMetadataReady(const QStringList& filePaths)
     if (changedRows.isEmpty())
         return;
 
+    // The Taken column updates promptly (cheap); the re-sort is coalesced
     const auto [minIt, maxIt] = std::minmax_element(changedRows.begin(), changedRows.end());
     emit dataChanged(index(*minIt, Col_Taken), index(*maxIt, Col_Taken));
 
-    if (m_sortColumn == Col_Taken) {
-        const qint64 t0 = slideTraceMs();
-        sort(m_sortColumn, m_sortOrder);
-        TRACE_SLIDE("metadata re-sort n=%d dur=%lldms", int(filePaths.size()),
-                    (long long)(slideTraceMs() - t0));
+    maybeResort();
+}
+
+void MediaModel::onMetadataBatchFinished(const QStringList& filePaths)
+{
+    // Covers the paths a batch left uncached (unreadable files): they would
+    // otherwise keep the progress text pending forever
+    if (metadataArrived(filePaths) && m_heldScan)
+        releaseHeldScan("complete");
+}
+
+void MediaModel::setMetadataOutstanding(const QStringList& misses)
+{
+    m_metaOutstanding = QSet<QString>(misses.cbegin(), misses.cend());
+    m_metaTotal = m_metaOutstanding.size();
+    emit metadataProgress(0, m_metaTotal);
+}
+
+// Returns true when these paths took the outstanding set from non-empty to
+// empty — the only "everything arrived" that may release a held scan. Paths
+// that are not outstanding (another folder's late batch, a path announced
+// twice) change nothing and return false; so does an empty set, which is
+// also the state before the prime has reported its misses.
+bool MediaModel::metadataArrived(const QStringList& paths)
+{
+    if (m_metaOutstanding.isEmpty())
+        return false;
+    int dropped = 0;
+    for (const QString& fp : paths)
+        dropped += m_metaOutstanding.remove(fp) ? 1 : 0;
+    if (dropped == 0)
+        return false;
+    if (m_metaOutstanding.isEmpty()) {
+        TRACE_SLIDE("metadata complete n=%d", m_metaTotal);
+        const int total = m_metaTotal;
+        m_metaTotal = 0;
+        emit metadataProgress(total, 0);
+        return true;
     }
+    emit metadataProgress(m_metaTotal - m_metaOutstanding.size(), m_metaTotal);
+    return false;
+}
+
+void MediaModel::noteTakenChanged(const QString& path)
+{
+    if (m_sortColumn != Col_Taken)
+        return;
+    if (!m_resortChanged.contains(path)) {
+        m_resortChanged.insert(path);
+        ++m_resortChangedCount;
+    }
+}
+
+// Is any row whose sort key changed out of order with a neighbour? The
+// list was sorted before the keys changed, so every other adjacent pair is
+// still in order — the check is exact, and a folder whose capture times
+// match the mtime stand-ins never re-sorts at all.
+bool MediaModel::resortNeeded() const
+{
+    if (m_sortColumn != Col_Taken || m_resortChanged.isEmpty() || m_items.size() < 2)
+        return false;
+    for (const QString& fp : m_resortChanged) {
+        const int row = m_rowByPath.value(fp, -1);
+        if (row < 0)
+            continue;
+        if (row > 0 && lessThan(m_items.at(row), m_items.at(row - 1), m_sortColumn, m_sortOrder))
+            return true;
+        if (row + 1 < m_items.size()
+            && lessThan(m_items.at(row + 1), m_items.at(row), m_sortColumn, m_sortOrder))
+            return true;
+    }
+    return false;
+}
+
+void MediaModel::maybeResort()
+{
+    if (m_sortColumn != Col_Taken || m_resortChanged.isEmpty())
+        return;
+    // Everything arrived (small directory, warm cache): sort at once.
+    // Otherwise one re-sort per kResortCoalesceMs at most.
+    if (m_metaOutstanding.isEmpty()) {
+        m_resortTimer->stop();
+        if (resortNeeded())
+            resortNow();
+        else
+            m_resortChanged.clear();
+        return;
+    }
+    if (!m_resortTimer->isActive())
+        m_resortTimer->start();
+}
+
+// Re-sorts the displayed rows IN PLACE as a layout change (persistent
+// indexes remapped by path), not as a model reset: a reset dropped the
+// views' hover, pending click, zoom gesture, reflow and scroll animations
+// — ten times a second while a folder's capture times arrived. The views
+// anchor their viewport on an unchanged visible item (reorderedPaths()).
+void MediaModel::resortNow()
+{
+    const qint64 t0 = slideTraceMs();
+    const int changed = m_resortChangedCount;
+    m_resortChangedCount = 0;
+
+    emit layoutAboutToBeChanged({}, QAbstractItemModel::VerticalSortHint);
+
+    const QModelIndexList oldPersistent = persistentIndexList();
+    QStringList oldPaths;
+    oldPaths.reserve(oldPersistent.size());
+    for (const QModelIndex& idx : oldPersistent)
+        oldPaths.append(idx.row() >= 0 && idx.row() < m_items.size()
+                        ? m_items.at(idx.row()).filePath : QString());
+
+    sortItemsInPlace();
+    rebuildRowIndex();
+
+    QModelIndexList newPersistent;
+    newPersistent.reserve(oldPersistent.size());
+    for (int i = 0; i < oldPersistent.size(); ++i) {
+        const int row = m_rowByPath.value(oldPaths.at(i), -1);
+        newPersistent.append(row >= 0 ? index(row, oldPersistent.at(i).column()) : QModelIndex());
+    }
+    changePersistentIndexList(oldPersistent, newPersistent);
+
+    // The views re-report their (anchored) range right after layoutChanged;
+    // the range numbers may match the active priority range while the rows
+    // behind them do not — setVisibleRows must look once.
+    m_rowsReordered = true;
+    emit layoutChanged({}, QAbstractItemModel::VerticalSortHint);
+    m_rowsReordered = false;
+    m_resortChanged.clear();
+
+    TRACE_SLIDE("metadata re-sort n=%d dur=%lldms", changed,
+                (long long)(slideTraceMs() - t0));
 }
 
 void MediaModel::rebuildRowIndex()
@@ -943,6 +1279,17 @@ void MediaModel::requestDecode(const QStringList& paths)
     QList<Job> batch;
     batch.reserve(paths.size());
     for (const QString& fp : paths) {
+        // Held for the visible wave's batch (handleThumbnailReady): the
+        // item is in the RAM cache and in m_loadedPaths already, so every
+        // lazy path — data() on the next paint, the setVisibleRows
+        // pre-decode loop, a background notification of the same path —
+        // would decode and reveal it NOW, one cell per frame at disk pace,
+        // and the batch would then find nothing left to paint (traced: 60
+        // `decode done n=1` per page, `white=` dropping by one per frame).
+        // The decode is requested when deliverWaveBatch flushes the batch;
+        // until then the cell stays as it is (white, or its preview).
+        if (m_waveHeld.contains(fp))
+            continue;
         const QString pendingKey = fp + keySuffix;
         if (m_decodePending.contains(pendingKey))
             continue;
@@ -1581,6 +1928,21 @@ void MediaModel::setVisibleRows(int first, int last)
     else
         m_scrollDirection = 0;
 
+    // Scroll in progress = this range change lands less than kScrollSettleMs
+    // after the previous one (a scrollbar drag reports a new range every
+    // ~4 ms). Only range changes are stamped. A same-range re-evaluation
+    // (the 40 ms ready flush, a size jitter right after the load) joins the
+    // deferral only while one is pending — the flush used to issue the wave
+    // for a mid-drag viewport that the per-event deferral had just
+    // withheld — and stays immediate otherwise, so the first wave of a
+    // fresh directory and its key-jitter re-issue are untouched.
+    const bool rangeChanged = (first != m_visibleFirst || last != m_visibleLast);
+    const bool scrolling = (rangeChanged || m_scrollSettlePending)
+                           && m_visibleRangeChanged.isValid()
+                           && m_visibleRangeChanged.elapsed() < kScrollSettleMs;
+    if (rangeChanged)
+        m_visibleRangeChanged.start();
+
     m_visibleFirst = first;
     m_visibleLast  = last;
 
@@ -1629,6 +1991,49 @@ void MediaModel::setVisibleRows(int first, int last)
 
     if (hasMissingVisible) {
         const int sizeKey = m_thumbSize.width();
+        if (scrolling) {
+            // Pages the user is scrolling PAST: no new disk reads for them.
+            // Traced on a USB disk: a scrollbar drag produced a `visible
+            // reload` per 4 ms scroll event, each cancelling the last and
+            // queueing a fresh wave, so the two read slots spent the whole
+            // drag on headers of rows that were already gone. The cells
+            // that have cached thumbnails were decoded above and paint as
+            // before; the wave for the FINAL range is issued once the
+            // viewport has been still for kScrollSettleMs (onScrollDebounced,
+            // `visible settle`). A wave still active for a range we left is
+            // stopped now rather than at the settle (same rule as below).
+            if (m_visiblePriorityActive) {
+                m_loader->cancelPending();
+                m_visiblePriorityActive = false;
+                m_visiblePriorityFirst = -1;
+                m_visiblePriorityLast = -1;
+                m_visiblePrioritySizeKey = 0;
+            }
+            m_scrollSettlePending = true;
+            // Every scroll event restarts the settle clock; a same-range
+            // re-evaluation only makes sure it is running.
+            if (rangeChanged || !m_scrollDebounce->isActive())
+                m_scrollDebounce->start();
+            return;
+        }
+        // Rows reordered under an anchored viewport (metadata re-sort): the
+        // range numbers are the same, the rows behind them mostly too. Top
+        // up the visible wave for the few items that moved in — no
+        // cancelPending: the keys already queued or in progress are
+        // dropped by the loader's dedupe, so a wave that is right stays
+        // untouched (the old `visible reload` per re-sort restarted it).
+        if (m_rowsReordered) {
+            m_rowsReordered = false;   // one top-up per re-sort (the anchoring
+                                       // scroll and the final range report both land here)
+            TRACE_SLIDE("visible refresh %d..%d (re-sort) key=%d", first, last, sizeKey);
+            m_lastWaveKind = "reload";
+            m_visiblePriorityActive = true;
+            m_visiblePriorityFirst = first;
+            m_visiblePriorityLast = last;
+            m_visiblePrioritySizeKey = sizeKey;
+            requestVisibleThumbnails(first, last, true);
+            return;
+        }
         // Same range AND same quantized extraction bucket = the queued work
         // is already exactly right — re-issuing would only clear and
         // re-order the in-flight queue (display-size deltas are handled by
@@ -1640,6 +2045,7 @@ void MediaModel::setVisibleRows(int first, int last)
                                            == ThumbnailLoader::quantizedSizeKey(sizeKey);
         if (!samePriorityRange) {
             TRACE_SLIDE("visible reload %d..%d key=%d", first, last, sizeKey);
+            m_lastWaveKind = "reload";
             m_visiblePriorityActive = true;
             m_visiblePriorityFirst = first;
             m_visiblePriorityLast = last;
@@ -1673,6 +2079,11 @@ void MediaModel::setVisibleRows(int first, int last)
 
 void MediaModel::onScrollDebounced()
 {
+    // Set when setVisibleRows deferred the visible wave of a scroll in
+    // progress; this tick issues it for the final range.
+    const bool settle = m_scrollSettlePending;
+    m_scrollSettlePending = false;
+
     if (m_items.isEmpty() || m_visibleFirst > m_visibleLast)
         return;
 
@@ -1704,7 +2115,14 @@ void MediaModel::onScrollDebounced()
                                        ThumbnailLoader::quantizedSizeKey(m_visiblePrioritySizeKey)
                                            == ThumbnailLoader::quantizedSizeKey(targetKey);
         if (!samePriorityRange) {
-            TRACE_SLIDE("debounce reload %d..%d key=%d", first, last, targetKey);
+            if (settle) {
+                TRACE_SLIDE("visible settle %d..%d after=%lldms key=%d", first, last,
+                            (long long)m_visibleRangeChanged.elapsed(), targetKey);
+                m_lastWaveKind = "settle";
+            } else {
+                TRACE_SLIDE("debounce reload %d..%d key=%d", first, last, targetKey);
+                m_lastWaveKind = "reload";
+            }
             m_visiblePriorityActive = true;
             m_visiblePriorityFirst = first;
             m_visiblePriorityLast = last;
@@ -1727,6 +2145,9 @@ void MediaModel::requestVisibleThumbnails(int first, int last, bool visibleOnly)
     if (first < 0) first = 0;
     if (last >= m_items.size()) last = m_items.size() - 1;
     if (first > last) return;
+
+    if (visibleOnly)
+        m_waveFirstBatchPending = true;   // a new wave: its first batch is the quick one
 
     const int targetKey = m_thumbSize.width();
     auto& cache = ThumbnailCache::instance();
@@ -1849,9 +2270,14 @@ void MediaModel::requestVisibleThumbnails(int first, int last, bool visibleOnly)
                     m_loader->requestExifPrefetch(exifPaths, exifIsVideos, basePriority - chunkIdx);
             }
             // Full decode for items without an EXIF stage (non-JPEG, known
-            // EXIF misses) that have no thumbnail
+            // EXIF misses) that have no thumbnail. NOT videos: those are
+            // the background timer's last pass (continueBackgroundPrefetch),
+            // after the window's images — a video extraction ties up a
+            // worker for 0.3–1 s on a disk, and off-screen ones used to be
+            // queued by the dozen here, ahead of the images.
             auto needsNonJpegPrefetch = [&](int i) {
                 const MediaItem& item = m_items.at(i);
+                if (item.isVideo) return false;
                 if (m_loadedPaths.contains(item.filePath)) return false;
                 if (m_failedPaths.contains(item.filePath)) return false;
                 return !hasExifStage(item);
@@ -1871,8 +2297,27 @@ bool MediaModel::hasExifStage(const MediaItem& item) const
 
 void MediaModel::onThumbnailReady(const QStringList& filePaths)
 {
+    handleThumbnailReady(filePaths, false);
+}
+
+void MediaModel::onWaveThumbnailReady(const QStringList& filePaths)
+{
+    handleThumbnailReady(filePaths, true);
+}
+
+void MediaModel::handleThumbnailReady(const QStringList& filePaths, bool waveItems)
+{
     if (filePaths.isEmpty())
         return;
+
+    // Hold completed items of a visible wave of at least kThumbBatchMinItems
+    // while the wave is still open: they are delivered together, in row
+    // order, by deliverWaveBatch (kThumbDeliverMs cadence, or the wave's
+    // end). Everything else — cache hits, the background prefetch, small
+    // waves — takes the 40 ms coalescing path as before.
+    const ThumbnailLoader::WaveState wave = waveItems ? m_loader->urgentWaveState()
+                                                      : ThumbnailLoader::WaveState{};
+    const bool hold = waveItems && wave.open > 0 && wave.size >= kThumbBatchMinItems;
 
     // Cheap, exact bookkeeping runs immediately — request predicates and the
     // unloaded counter must never lag behind the cache. Everything expensive
@@ -1887,11 +2332,51 @@ void MediaModel::onThumbnailReady(const QStringList& filePaths)
         if (!wasLoaded)
             --m_unloadedCount;
 
-        m_readyPending.insert(fp);
+        if (hold)
+            m_waveHeld.insert(fp);
+        else
+            m_readyPending.insert(fp);
     }
 
     if (!m_readyPending.isEmpty() && !m_readyCoalesce->isActive())
         m_readyCoalesce->start();
+    if (!m_waveHeld.isEmpty() && !m_waveDeliver->isActive()) {
+        m_waveHoldStart = slideTraceMs();
+        // The wave's first batch goes out sooner than the rest (constants
+        // above): m_waveFirstBatchPending is set by every issued wave and
+        // cleared by the first delivery.
+        m_waveDeliver->start(m_waveFirstBatchPending ? kThumbFirstDeliverMs
+                                                     : kThumbDeliverMs);
+    }
+}
+
+void MediaModel::onUrgentWaveDone()
+{
+    // The wave's last item is delivered (its notification was posted before
+    // this one): paint what is held now instead of waiting out the timer.
+    if (!m_waveHeld.isEmpty())
+        deliverWaveBatch();
+}
+
+void MediaModel::deliverWaveBatch()
+{
+    m_waveDeliver->stop();
+    if (m_waveHeld.isEmpty())
+        return;
+    m_readyPending.unite(m_waveHeld);
+    m_waveHeld.clear();   // before the flush: requestDecode skips held paths
+    m_waveFirstBatchPending = false;
+    m_flushReason = "wave batch";
+    flushThumbnailReady();
+    m_flushReason = nullptr;
+}
+
+void MediaModel::clearReadyState()
+{
+    m_readyPending.clear();
+    m_waveHeld.clear();
+    if (m_waveDeliver)
+        m_waveDeliver->stop();
 }
 
 void MediaModel::flushThumbnailReady()
@@ -1913,7 +2398,8 @@ void MediaModel::flushThumbnailReady()
     const int keepFirst = qMax(0, m_visibleFirst - kDecodedMargin);
     const int keepLast  = qMin(int(m_items.size()) - 1, m_visibleLast + kDecodedMargin);
 
-    QStringList decodeBatch;
+    struct Ready { QString path; int row; };
+    QList<Ready> readyRows;
     int firstRow = std::numeric_limits<int>::max();
     int lastRow = -1;
 
@@ -1932,15 +2418,41 @@ void MediaModel::flushThumbnailReady()
             && decoded->sizeKey == currentKey && decoded->sharp)
             continue;
 
-        decodeBatch.append(fp);
+        readyRows.append({fp, row});
         firstRow = qMin(firstRow, row);
         lastRow = qMax(lastRow, row);
     }
 
-    if (!decodeBatch.isEmpty()) {
-        TRACE_SLIDE("thumbs ready n=%d rows=%d..%d (visible %d..%d key=%d)",
-                    int(decodeBatch.size()), firstRow, lastRow,
-                    m_visibleFirst, m_visibleLast, currentKey);
+    if (!readyRows.isEmpty()) {
+        // Row order: the decode pool works the batch top-down, so a held
+        // wave batch fills the page from the top instead of in random spots.
+        std::sort(readyRows.begin(), readyRows.end(),
+                  [](const Ready& a, const Ready& b) { return a.row < b.row; });
+        QStringList decodeBatch;
+        decodeBatch.reserve(readyRows.size());
+        for (const Ready& r : readyRows)
+            decodeBatch.append(r.path);
+        // None of the delivered rows lies within the visible range: this is
+        // a background/neighbourhood delivery, not the visible page still
+        // filling — label it so a trace reader does not mistake it for the
+        // latter (see the "page complete"/"page incomplete" trace lines).
+        bool anyVisible = false;
+        for (const Ready& r : readyRows) {
+            if (r.row >= m_visibleFirst && r.row <= m_visibleLast) {
+                anyVisible = true;
+                break;
+            }
+        }
+        const char* prefetchTag = anyVisible ? "" : " (prefetch)";
+        if (m_flushReason)
+            TRACE_SLIDE("thumbs ready%s n=%d rows=%d..%d (visible %d..%d key=%d) (%s after=%lldms)",
+                        prefetchTag, int(decodeBatch.size()), firstRow, lastRow,
+                        m_visibleFirst, m_visibleLast, currentKey, m_flushReason,
+                        (long long)(slideTraceMs() - m_waveHoldStart));
+        else
+            TRACE_SLIDE("thumbs ready%s n=%d rows=%d..%d (visible %d..%d key=%d)",
+                        prefetchTag, int(decodeBatch.size()), firstRow, lastRow,
+                        m_visibleFirst, m_visibleLast, currentKey);
         requestDecode(decodeBatch);
     }
 
@@ -1992,6 +2504,15 @@ void MediaModel::continueBackgroundPrefetch()
         : n / 2;
 
     constexpr int batchLimit = 128;
+    // Videos per tick once the window's images are done: ONE background
+    // video extraction in flight at the video gate's background slot plus
+    // one queued behind it (the in-flight one is dropped by the loader's
+    // m_inProgress dedupe on the next tick), so no more than two workers
+    // ever sit in the video slot queue (a 128-video chunk used to park
+    // every worker there, starving the image prefetch). A visible video
+    // does not wait for either: the gate keeps a second slot reserved for
+    // urgent readers (MediaReadGate.h).
+    constexpr int videoBatchLimit = 2;
 
     QStringList exifPaths;
     QList<bool> exifIsVideos;
@@ -2010,26 +2531,38 @@ void MediaModel::continueBackgroundPrefetch()
     const int prefetchRadius = ThumbnailCache::instance().maxEntries() / 4;
     const int maxDist = qMin(qMax(center, n - 1 - center), prefetchRadius);
 
-    for (int dist = 0; dist <= maxDist && collected < batchLimit; ++dist) {
-        for (int side = 0; side < 2 && collected < batchLimit; ++side) {
-            const int idx = (side == 0) ? center - dist : center + dist;
-            if (idx < 0 || idx >= n) continue;
-            if (side == 1 && dist == 0) continue;
+    // Two passes over the window, nearest first: images, and only when no
+    // image is left, videos. A video extraction holds a worker and the
+    // video read slot for 0.3–1 s on a disk (FFmpeg opens the container at
+    // the file end and decodes a frame); interleaved with the images it
+    // produced 92 s of extraction far ahead of the viewport on a USB
+    // folder while the screenful's JPEG headers waited.
+    auto collect = [&](bool videos, int limit) {
+        for (int dist = 0; dist <= maxDist && collected < limit; ++dist) {
+            for (int side = 0; side < 2 && collected < limit; ++side) {
+                const int idx = (side == 0) ? center - dist : center + dist;
+                if (idx < 0 || idx >= n) continue;
+                if (side == 1 && dist == 0) continue;
 
-            const MediaItem& item = m_items.at(idx);
-            if (!m_loadedPaths.contains(item.filePath)
-                && !m_failedPaths.contains(item.filePath)) {
-                if (hasExifStage(item)) {
-                    exifPaths.append(item.filePath);
-                    exifIsVideos.append(false);
-                } else {
-                    fullPaths.append(item.filePath);
-                    fullIsVideos.append(item.isVideo);
+                const MediaItem& item = m_items.at(idx);
+                if (item.isVideo != videos) continue;
+                if (!m_loadedPaths.contains(item.filePath)
+                    && !m_failedPaths.contains(item.filePath)) {
+                    if (hasExifStage(item)) {
+                        exifPaths.append(item.filePath);
+                        exifIsVideos.append(false);
+                    } else {
+                        fullPaths.append(item.filePath);
+                        fullIsVideos.append(item.isVideo);
+                    }
+                    ++collected;
                 }
-                ++collected;
             }
         }
-    }
+    };
+    collect(false, batchLimit);
+    if (collected == 0)
+        collect(true, videoBatchLimit);
 
     // Window fully loaded (or only failed items left): stop the timer. It is
     // restarted from onThumbnailReady when scrolling brings unloaded items

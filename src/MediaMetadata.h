@@ -4,7 +4,8 @@
 #include <QDateTime>
 #include <QStringList>
 
-// Media metadata read via exiftool: capture time and user tags.
+// Media metadata read via lexiftool (exiftool in-process): capture time and
+// user tags.
 // Tags follow the AVES convention: XMP dc:subject is the primary store,
 // IPTC keywords are merged in when present.
 struct MediaMetadata {
