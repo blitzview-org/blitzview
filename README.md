@@ -68,8 +68,14 @@ cmake -B build/release -DCMAKE_BUILD_TYPE=Release -DLEXIFTOOL_ROOT=/path/to/lexi
 To install system-wide on Linux (binary, desktop entry and icons):
 
 ```sh
-cmake --install build/release --prefix /usr/local
+make install               # PREFIX=/usr/local by default; DESTDIR is honoured
 ```
+
+It builds Release as your user and then installs, asking for `sudo` only when
+the target directory is not writable (so `make install PREFIX=$HOME/.local`
+or a `DESTDIR` staging install runs without it). `make uninstall` removes the
+installed files again. With plain CMake the install step is
+`sudo cmake --install build/release --prefix /usr/local`.
 
 See the `Makefile` for the other targets — `make build` for a Debug build in
 `build/debug`, and `make linux-portable` / `make windows-portable` /

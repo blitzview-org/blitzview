@@ -54,20 +54,46 @@ build: ## Configure ./build/$(TYPE) and compile BlitzView (TYPE=Debug default)
 release: ## Same as 'make build' with TYPE=Release (asserts off, fast)
 	@$(MAKE) build BUILD_TYPE=Release
 
-# System-wide install (Linux only, see CMakeLists.txt). Builds Release first,
-# since a dev build is not what should end up on the system. Respects
-# DESTDIR/PREFIX the usual way, e.g. `make install PREFIX=/usr DESTDIR=/tmp/pkg`.
+# System-wide install (Linux only, see CMakeLists.txt). The CMake install
+# itself is plain (`cmake --install build/release`, root for /usr/local); this
+# convenience target wraps it:
+#   make install
+# builds Release as YOUR user (a dev build is not what should end up on the
+# system), then runs `cmake --install` — through sudo only when the target is
+# not writable, so the password prompt comes exactly when it is needed.
+# Writable targets need no sudo: `make install PREFIX=$HOME/.local` or
+# packaging with `make install PREFIX=/usr DESTDIR=/tmp/pkg`.
+# Run as root (`sudo make install`), nothing is built — that would leave
+# root-owned files in build/release — the existing Release build is installed.
 PREFIX ?= /usr/local
 
-install: release ## Install blitzview system-wide (Linux; PREFIX=/usr/local default)
-	cmake --install build/release --prefix $(PREFIX)
+# "sudo " when the nearest existing parent of $(DESTDIR)$(PREFIX) (or of an
+# install_manifest entry, for uninstall) is not writable and we are not root.
+define bv_sudo_for
+d="$(1)"; while [ ! -e "$$d" ]; do d=$$(dirname "$$d"); done; \
+if [ "$$(id -u)" -ne 0 ] && [ ! -w "$$d" ]; then echo sudo; fi
+endef
 
-uninstall: ## Remove the files listed in build/release/install_manifest.txt
-	@if [ -f build/release/install_manifest.txt ]; then \
-	    xargs rm -f < build/release/install_manifest.txt; \
-	else \
-	    echo "No build/release/install_manifest.txt -- run 'make install' first"; \
+install: ## Build Release as you, install system-wide (sudo only when needed; PREFIX=/usr/local)
+	@if [ "$$(id -u)" -ne 0 ]; then \
+	    $(MAKE) release; \
+	elif [ ! -x build/release/blitzview ]; then \
+	    echo "No Release build in build/release -- run 'make install' as your user (it asks for sudo itself)."; \
+	    exit 1; \
 	fi
+	@SUDO=$$($(call bv_sudo_for,$(DESTDIR)$(PREFIX))); \
+	if [ -n "$$SUDO" ]; then echo "Installing to $(DESTDIR)$(PREFIX) needs root -- using sudo."; fi; \
+	$$SUDO cmake --install build/release --prefix $(PREFIX)
+
+uninstall: ## Remove the files listed in build/release/install_manifest.txt (sudo only when needed)
+	@if [ ! -f build/release/install_manifest.txt ]; then \
+	    echo "No build/release/install_manifest.txt -- run 'make install' first"; \
+	    exit 0; \
+	fi; \
+	first=$$(head -n1 build/release/install_manifest.txt); \
+	SUDO=$$($(call bv_sudo_for,$$(dirname "$$first"))); \
+	if [ -n "$$SUDO" ]; then echo "Removing files under $$(dirname "$$first") needs root -- using sudo."; fi; \
+	xargs $$SUDO rm -f < build/release/install_manifest.txt
 
 deinstall: uninstall ## Alias for 'uninstall'
 
