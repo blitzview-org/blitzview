@@ -1269,8 +1269,6 @@ void GridView::paintEvent(QPaintEvent* event)
             TRACE_SLIDE("page complete rows=%d..%d cells=%d after=%lldms (since %s)",
                         m_pageRangeFirst, m_pageRangeLast, paintedCells,
                         (long long)sinceMs, kind);
-            m_sourceModel->reportPageComplete(m_pageRangeFirst, m_pageRangeLast,
-                                              paintedCells, sinceMs);
         }
     };
     auto countCell = [&](const QModelIndex& mi) {
@@ -2699,8 +2697,6 @@ void GridView::trackPageRangeChange(int firstItem, int lastItem)
         TRACE_SLIDE("page incomplete rows=%d..%d white=%d after=%lldms",
                     m_pageRangeFirst, m_pageRangeLast, m_lastWhiteCells,
                     (long long)sinceMs);
-        m_sourceModel->reportPageIncomplete(m_pageRangeFirst, m_pageRangeLast,
-                                            m_lastWhiteCells, sinceMs);
     }
     m_pageRangeFirst = firstItem;
     m_pageRangeLast = lastItem;

@@ -524,6 +524,8 @@ void MediaModel::loadDirectories(const QStringList& paths, bool recursive)
         MetadataService::instance().dropQueued(staleReads);
 
     emit loadingFinished(0);
+    m_scanning = true;
+    m_scanFound = std::make_shared<std::atomic<int>>(0);
     emit scanningStarted();
 
     const quint64 generation = m_scanGeneration;
@@ -538,7 +540,7 @@ void MediaModel::loadDirectories(const QStringList& paths, bool recursive)
         m_scanWatcher->cancel();
 
     QFuture<MediaScanResult> future = QtConcurrent::run(
-        [paths, recursive]() -> MediaScanResult {
+        [paths, recursive, found = m_scanFound]() -> MediaScanResult {
             const qint64 t0 = slideTraceMs();
             MediaScanResult result;
             QSet<QString> seen;
@@ -581,6 +583,7 @@ void MediaModel::loadDirectories(const QStringList& paths, bool recursive)
                     item.fileType     = ext;
                     item.isVideo      = isVideo;
                     result.items.append(item);
+                    found->fetch_add(1, std::memory_order_relaxed);
                 }
             }
             TRACE_SLIDE("scan walk files=%d dirs=%d dur=%lldms",
@@ -651,6 +654,8 @@ void MediaModel::loadDirectories(const QStringList& recursive, const QStringList
         MetadataService::instance().dropQueued(staleReads);
 
     emit loadingFinished(0);
+    m_scanning = true;
+    m_scanFound = std::make_shared<std::atomic<int>>(0);
     emit scanningStarted();
 
     if (!m_scanWatcher) {
@@ -662,7 +667,7 @@ void MediaModel::loadDirectories(const QStringList& recursive, const QStringList
         m_scanWatcher->cancel();
 
     QFuture<MediaScanResult> future = QtConcurrent::run(
-        [recursive, individual]() -> MediaScanResult {
+        [recursive, individual, found = m_scanFound]() -> MediaScanResult {
             const qint64 t0 = slideTraceMs();
             MediaScanResult result;
             QSet<QString> seen;
@@ -699,6 +704,7 @@ void MediaModel::loadDirectories(const QStringList& recursive, const QStringList
                     item.fileType     = ext;
                     item.isVideo      = isVideo;
                     result.items.append(item);
+                    found->fetch_add(1, std::memory_order_relaxed);
                 }
             };
 
@@ -823,6 +829,7 @@ void MediaModel::applyScan(MediaScanResult&& result)
     TRACE_SLIDE("scan apply n=%d dur=%lldms", int(m_items.size()),
                 (long long)(slideTraceMs() - tApply));
 
+    m_scanning = false;
     emit scanningFinished();
     emit loadingFinished(m_items.size());
 
@@ -934,6 +941,13 @@ void MediaModel::applyFilter()
 QStringList MediaModel::tagsInDirectory() const
 {
     QSet<QString> tags;
+    // Trace only: files per tag and the scope's metadata coverage — a tag
+    // missing from the dialog is either absent from the cache entries or
+    // on files whose metadata has not arrived (missing=)
+    const bool trace = slideTraceEnabled();
+    QMap<QString, int> filesPerTag;
+    int scope = 0, missing = 0;
+    QStringList missingNames;
     for (const MediaItem& item : std::as_const(m_masterItems)) {
         // Offer tags of the path-filtered scope (NOT tag-filtered — the
         // menu must keep showing unchecked siblings and checked entries)
@@ -942,21 +956,7 @@ QStringList MediaModel::tagsInDirectory() const
         ++scope;
         if (auto meta = MetadataCache::instance().peek(item.filePath)) {
             for (const QString& t : meta->tags)
-    // Trace only: files per tag and the scope's metadata coverage — a tag
-    // missing from the dialog is either absent from the cache entries or
-    // on files whose metadata has not arrived (missing=)
-    const bool trace = slideTraceEnabled();
-    QMap<QString, int> filesPerTag;
-    int scope = 0, missing = 0;
-    QStringList missingNames;
                 tags.insert(t);
-    }
-    for (const QString& t : m_filterTags)
-        tags.insert(t);
-    QStringList out(tags.cbegin(), tags.cend());
-    out.sort(Qt::CaseInsensitive);
-    return out;
-}
             if (trace) {
                 const QSet<QString> fileTags(meta->tags.cbegin(), meta->tags.cend());
                 for (const QString& t : fileTags)
@@ -965,11 +965,11 @@ QStringList MediaModel::tagsInDirectory() const
         } else if (trace && ++missing <= 5) {
             missingNames.append(item.fileName);
         }
-
-void MediaModel::primeMetadataAsync(const QStringList& primePaths)
-{
-    if (!m_metaPrimeWatcher) {
-        m_metaPrimeWatcher = new QFutureWatcher<QStringList>(this);
+    }
+    for (const QString& t : m_filterTags)
+        tags.insert(t);
+    QStringList out(tags.cbegin(), tags.cend());
+    out.sort(Qt::CaseInsensitive);
     if (trace) {
         QStringList counts;
         for (auto it = filesPerTag.cbegin(); it != filesPerTag.cend(); ++it)
@@ -981,6 +981,13 @@ void MediaModel::primeMetadataAsync(const QStringList& primePaths)
                     qPrintable(m_filterTags.join(QLatin1Char('|'))),
                     qPrintable(counts.join(QLatin1Char(' '))));
     }
+    return out;
+}
+
+void MediaModel::primeMetadataAsync(const QStringList& primePaths)
+{
+    if (!m_metaPrimeWatcher) {
+        m_metaPrimeWatcher = new QFutureWatcher<QStringList>(this);
         connect(m_metaPrimeWatcher, &QFutureWatcher<QStringList>::finished,
                 this, [this]() {
             // Cancelled prime (window closing / new load): no result to read

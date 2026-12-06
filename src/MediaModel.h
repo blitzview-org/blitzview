@@ -14,6 +14,7 @@
 #include <QFileSystemWatcher>
 #include <atomic>
 #include <limits>
+#include <memory>
 #include <optional>
 #include "MediaItem.h"
 
@@ -109,25 +110,22 @@ public:
     int metadataOutstanding() const { return m_metaOutstanding.size(); }
     int metadataTotal() const { return m_metaTotal; }
 
+    // Directory scan in progress (scanningStarted → scanningFinished) and the
+    // media files it has found so far — the status bar's "Scanning… n files".
+    // The total is unknown until the walk ends, so there is no percentage.
+    bool isScanning() const { return m_scanning; }
+    int  scannedFiles() const { return m_scanFound ? m_scanFound->load(std::memory_order_relaxed) : 0; }
+
     static QSize thumbnailSize() { return {128, 128}; }
 
     // Page-completion trace (BLITZVIEW_TRACE_SLIDE, see GridView::paintEvent
     // "page complete" trace): elapsed time since the visible range
     // last changed, and whether the wave that filled it was issued
-    // immediately ("reload") or after a scroll settle ("settle"). GridView
-    // reports a page's completion/abandonment through reportPageComplete/
-    // reportPageIncomplete, which only forward the numbers via signal —
-    // MainWindow decides whether to show them (status bar, trace active).
+    // immediately ("reload") or after a scroll settle ("settle").
     qint64 visibleRangeChangedMs() const {
         return m_visibleRangeChanged.isValid() ? m_visibleRangeChanged.elapsed() : 0;
     }
     const char* lastWaveKind() const { return m_lastWaveKind ? m_lastWaveKind : "reload"; }
-    void reportPageComplete(int first, int last, int cells, qint64 ms) {
-        emit pageComplete(first, last, cells, ms);
-    }
-    void reportPageIncomplete(int first, int last, int white, qint64 ms) {
-        emit pageIncomplete(first, last, white, ms);
-    }
 
     // Sync mode: watches the loaded directories for filesystem changes
     // (add/remove/rename) and automatically rescans. Independent of this,
@@ -149,11 +147,6 @@ signals:
     // Outstanding metadata reads for the displayed items changed
     // (done = total - outstanding); total 0 = nothing pending.
     void metadataProgress(int done, int total);
-    // Page-completion trace (see visibleRangeChangedMs() above): emitted by
-    // GridView's paint diagnostics, not by this model — it only relays the
-    // numbers so MainWindow's status bar has one place to pick them up.
-    void pageComplete(int first, int last, int cells, qint64 ms);
-    void pageIncomplete(int first, int last, int white, qint64 ms);
 
 private slots:
     void onThumbnailReady(const QStringList& filePaths);
@@ -328,6 +321,10 @@ private:
     // Async directory scanning
     QFutureWatcher<MediaScanResult>* m_scanWatcher = nullptr;
     quint64 m_scanGeneration = 0;
+    bool    m_scanning = false;
+    // Running count of the current walk, written by the worker; a new scan
+    // gets a fresh counter, so a cancelled walk still running cannot bump it
+    std::shared_ptr<std::atomic<int>> m_scanFound;
     // Applies a finished scan to the model (the reset that populates the
     // view): cache reconciliation, filter, sort, row index, watches,
     // prefetch. Split from onScanFinished for the bounded metadata wait.

@@ -185,6 +185,7 @@ private:
     // dataChanged far faster than a status line needs to change, and every
     // setText relayouts the status bar on the UI thread.
     QTimer*         m_statusThrottle = nullptr;
+    QTimer*         m_scanStatusTimer = nullptr;   // polls MediaModel::scannedFiles while scanning
 
     // Fullscreen presentation mode state
     QWidget*    m_fsHotZone     = nullptr;  // top-edge reveal strip
@@ -234,12 +235,6 @@ private:
     // model still waits for capture times/tags (metadataProgress)
     int             m_metaDone = 0;
     int             m_metaTotal = 0;
-    // Last page-completion readout from GridView's paint diagnostics
-    // (MediaModel::pageComplete/pageIncomplete), shown in the status bar
-    // only while BLITZVIEW_TRACE_SLIDE is active (see the "page complete"/
-    // "page incomplete" trace lines). Empty when tracing is off or nothing
-    // has completed yet.
-    QString         m_pageCompletionText;
     QString         statusText(int total, int loaded) const;
     QStringList     m_selectedRecursive;
     QStringList     m_selectedIndividual;

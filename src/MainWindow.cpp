@@ -763,26 +763,17 @@ MainWindow::MainWindow(const QStringList& initialDirs, QWidget* parent,
         if (!m_statusThrottle->isActive())
             m_statusThrottle->start();
     });
-    // Page-completion readout (GridView's paint diagnostics via the model,
-    // the "page complete"/"page incomplete" trace lines): only meaningful
-    // while tracing, and
-    // shown promptly rather than waiting out the 200 ms throttle — the
-    // point is to see the completion moment the trace proves happened.
-    connect(m_model, &MediaModel::pageComplete, this,
-            [this](int first, int last, int cells, qint64 ms) {
-        if (!slideTraceEnabled())
-            return;
-        m_pageCompletionText = tr("page %1..%2 complete in %3 ms")
-            .arg(first).arg(last).arg(ms);
-        Q_UNUSED(cells);
+    // Directory walk: the worker only bumps a counter, so the status bar
+    // polls it at the throttle rate while the scan runs
+    m_scanStatusTimer = new QTimer(this);
+    m_scanStatusTimer->setInterval(200);
+    connect(m_scanStatusTimer, &QTimer::timeout, this, &MainWindow::onThumbnailLoaded);
+    connect(m_model, &MediaModel::scanningStarted, this, [this]() {
+        m_scanStatusTimer->start();
         onThumbnailLoaded();
     });
-    connect(m_model, &MediaModel::pageIncomplete, this,
-            [this](int first, int last, int white, qint64 ms) {
-        if (!slideTraceEnabled())
-            return;
-        m_pageCompletionText = tr("page %1..%2 incomplete: %3 white after %4 s")
-            .arg(first).arg(last).arg(white).arg(ms / 1000.0, 0, 'f', 1);
+    connect(m_model, &MediaModel::scanningFinished, this, [this]() {
+        m_scanStatusTimer->stop();
         onThumbnailLoaded();
     });
 
@@ -2486,13 +2477,16 @@ void MainWindow::onEditMetadataRequested(const QList<int>& rows)
     m_pendingMetaPaths = imagePaths + videoPaths;
     queueGroup(imagePaths, false);
     queueGroup(videoPaths, true);
+    onThumbnailLoaded();   // "Writing metadata…" in the status bar
 
     if (m_pendingMetaWrites == 0) {
         // No exiftool writes queued (e.g. only "mtime ← taken" for videos)
         if (!m_pendingMtimeVideos.isEmpty())
             finalizeMetadataWrites();
-        else
+        else {
             m_pendingMetaPaths.clear();
+            onThumbnailLoaded();
+        }
     }
 }
 
@@ -2567,6 +2561,7 @@ void MainWindow::onMetadataReadyForMtime(const QStringList& filePaths)
 void MainWindow::finishMetadataEdit()
 {
     m_pendingMetaPaths.clear();
+    onThumbnailLoaded();   // the "Writing metadata…" segment ends here
     m_model->loadDirectories(m_selectedRecursive, m_selectedIndividual);
     reapplySort();
 }
@@ -2692,17 +2687,20 @@ QString MainWindow::statusText(int total, int loaded) const
         ? tr("%1 of %2 files (filtered)  |  %3 loaded")
               .arg(total).arg(m_model->masterCount()).arg(loaded)
         : tr("%1 files  |  %2 loaded").arg(total).arg(loaded);
+    // Running background work — one segment per activity, shown with and
+    // without tracing (grid-interaction contract "Status bar")
+    if (m_model->isScanning())
+        text += tr("  |  Scanning… %1 files").arg(m_model->scannedFiles());
     if (m_metaTotal > 0)
         text += tr("  |  Reading metadata… %1/%2").arg(m_metaDone).arg(m_metaTotal);
-    if (slideTraceEnabled() && !m_pageCompletionText.isEmpty())
-        text += QStringLiteral("  |  ") + m_pageCompletionText;
+    if (!m_pendingMetaPaths.isEmpty())
+        text += tr("  |  Writing metadata… %n file(s)", nullptr, int(m_pendingMetaPaths.size()));
     return text;
 }
 
 void MainWindow::updateStatusBar(int total)
 {
     m_loadedCount = 0;
-    m_pageCompletionText.clear();
     m_statusLabel->setText(statusText(total, 0));
 }
 
