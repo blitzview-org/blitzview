@@ -67,8 +67,8 @@ release: ## Same as 'make build' with TYPE=Release (asserts off, fast)
 # root-owned files in build/release — the existing Release build is installed.
 PREFIX ?= /usr/local
 
-# "sudo " when the nearest existing parent of $(DESTDIR)$(PREFIX) (or of an
-# install_manifest entry, for uninstall) is not writable and we are not root.
+# "sudo " when the nearest existing parent of $(DESTDIR)$(PREFIX) is not
+# writable and we are not root.
 define bv_sudo_for
 d="$(1)"; while [ ! -e "$$d" ]; do d=$$(dirname "$$d"); done; \
 if [ "$$(id -u)" -ne 0 ] && [ ! -w "$$d" ]; then echo sudo; fi
@@ -85,15 +85,25 @@ install: ## Build Release as you, install system-wide (sudo only when needed; PR
 	if [ -n "$$SUDO" ]; then echo "Installing to $(DESTDIR)$(PREFIX) needs root -- using sudo."; fi; \
 	$$SUDO cmake --install build/release --prefix $(PREFIX)
 
+# Like install, uninstall asks for sudo itself: removing a file needs write
+# access to its directory, so every installed entry's directory is checked
+# (not just the first -- /usr/local/share/applications may be world-writable
+# while /usr/local/bin is not).
 uninstall: ## Remove the files listed in build/release/install_manifest.txt (sudo only when needed)
-	@if [ ! -f build/release/install_manifest.txt ]; then \
-	    echo "No build/release/install_manifest.txt -- run 'make install' first"; \
+	@m=build/release/install_manifest.txt; \
+	if [ ! -f $$m ]; then \
+	    echo "No $$m -- run 'make install' first"; \
 	    exit 0; \
 	fi; \
-	first=$$(head -n1 build/release/install_manifest.txt); \
-	SUDO=$$($(call bv_sudo_for,$$(dirname "$$first"))); \
-	if [ -n "$$SUDO" ]; then echo "Removing files under $$(dirname "$$first") needs root -- using sudo."; fi; \
-	xargs $$SUDO rm -f < build/release/install_manifest.txt
+	found=; SUDO=; \
+	while IFS= read -r f; do \
+	    { [ -e "$$f" ] || [ -L "$$f" ]; } || continue; \
+	    found=y; \
+	    if [ "$$(id -u)" -ne 0 ] && [ ! -w "$$(dirname "$$f")" ]; then SUDO=sudo; fi; \
+	done < $$m; \
+	if [ -z "$$found" ]; then echo "Nothing to remove -- none of the files in $$m is installed."; exit 0; fi; \
+	if [ -n "$$SUDO" ]; then echo "Removing the installed files needs root -- using sudo."; fi; \
+	tr '\n' '\0' < $$m | $$SUDO xargs -0 rm -fv
 
 deinstall: uninstall ## Alias for 'uninstall'
 
