@@ -4,6 +4,7 @@
 #include <QStringList>
 
 class QCheckBox;
+class QLabel;
 class QListWidget;
 
 // Small checklist dialog for filtering by tag (replaces a QMenu submenu,
@@ -23,7 +24,17 @@ public:
 
     QStringList checkedTags() const;
 
+    // Live refresh while metadata is still being read: replaces the offered
+    // tags, keeping every check (also on tags no longer offered — an active
+    // criterion must not vanish), the current row and the scroll position.
+    void setTags(const QStringList& tags);
+
+    // Metadata reading progress of the scope (MediaModel::metadataProgress):
+    // total > 0 shows that the list is still incomplete, total == 0 hides it.
+    void setMetadataProgress(int done, int total);
+
 private:
+    void populate(const QStringList& tags, const QStringList& checked);
     // Checked rows; *checkable receives the number of rows that CAN be
     // checked (the group rule cannot)
     int  countChecked(int* checkable = nullptr) const;
@@ -31,6 +42,9 @@ private:
     // Brings the master checkbox in line with the list: none / some / all
     void syncSelectAll();
 
+    QLabel*      m_prompt    = nullptr;
+    QLabel*      m_empty     = nullptr;
+    QLabel*      m_pending   = nullptr;
     QListWidget* m_list      = nullptr;
     QCheckBox*   m_selectAll = nullptr;
 };

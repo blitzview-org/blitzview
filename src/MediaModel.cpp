@@ -704,9 +704,11 @@ void MediaModel::loadDirectories(const QStringList& recursive, const QStringList
 
             for (const QString& path : recursive)  scan(path, true);
             for (const QString& path : individual)  scan(path, false);
-            TRACE_SLIDE("scan walk files=%d dirs=%d dur=%lldms",
+            TRACE_SLIDE("scan walk files=%d dirs=%d dur=%lldms recursive=[%s] individual=[%s]",
                         int(result.items.size()), int(result.visitedDirs.size()),
-                        (long long)(slideTraceMs() - t0));
+                        (long long)(slideTraceMs() - t0),
+                        qPrintable(recursive.join(QLatin1Char('|'))),
+                        qPrintable(individual.join(QLatin1Char('|'))));
             return result;
         });
 
@@ -937,8 +939,16 @@ QStringList MediaModel::tagsInDirectory() const
         // menu must keep showing unchecked siblings and checked entries)
         if (!m_filterPaths.isEmpty() && !m_filterPaths.contains(item.filePath))
             continue;
-        if (auto meta = MetadataCache::instance().peek(item.filePath))
+        ++scope;
+        if (auto meta = MetadataCache::instance().peek(item.filePath)) {
             for (const QString& t : meta->tags)
+    // Trace only: files per tag and the scope's metadata coverage — a tag
+    // missing from the dialog is either absent from the cache entries or
+    // on files whose metadata has not arrived (missing=)
+    const bool trace = slideTraceEnabled();
+    QMap<QString, int> filesPerTag;
+    int scope = 0, missing = 0;
+    QStringList missingNames;
                 tags.insert(t);
     }
     for (const QString& t : m_filterTags)
@@ -947,11 +957,30 @@ QStringList MediaModel::tagsInDirectory() const
     out.sort(Qt::CaseInsensitive);
     return out;
 }
+            if (trace) {
+                const QSet<QString> fileTags(meta->tags.cbegin(), meta->tags.cend());
+                for (const QString& t : fileTags)
+                    ++filesPerTag[t];
+            }
+        } else if (trace && ++missing <= 5) {
+            missingNames.append(item.fileName);
+        }
 
 void MediaModel::primeMetadataAsync(const QStringList& primePaths)
 {
     if (!m_metaPrimeWatcher) {
         m_metaPrimeWatcher = new QFutureWatcher<QStringList>(this);
+    if (trace) {
+        QStringList counts;
+        for (auto it = filesPerTag.cbegin(); it != filesPerTag.cend(); ++it)
+            counts.append(QStringLiteral("%1:%2").arg(it.key()).arg(it.value()));
+        TRACE_SLIDE("tag offer master=%d pathFilter=%d scope=%d missing=%d%s%s active=[%s] tags=[%s]",
+                    int(m_masterItems.size()), int(m_filterPaths.size()), scope, missing,
+                    missingNames.isEmpty() ? "" : " e.g. ",
+                    qPrintable(missingNames.join(QLatin1Char('|'))),
+                    qPrintable(m_filterTags.join(QLatin1Char('|'))),
+                    qPrintable(counts.join(QLatin1Char(' '))));
+    }
         connect(m_metaPrimeWatcher, &QFutureWatcher<QStringList>::finished,
                 this, [this]() {
             // Cancelled prime (window closing / new load): no result to read
@@ -977,8 +1006,20 @@ void MediaModel::primeMetadataAsync(const QStringList& primePaths)
                 return;
             }
 
-            const QStringList misses = m_metaPrimeWatcher->result();
-            TRACE_SLIDE("metadata prime misses n=%d", int(misses.size()));
+            // A miss may have been cached since the prime looked: the
+            // loader's fast path reads the visible JPEGs meanwhile, and its
+            // publish() can reach the model BEFORE the outstanding set
+            // exists (metadataArrived ignores it then), while request()
+            // skips cached paths — such a path would stay outstanding
+            // forever and the "Reading metadata…" progress never end.
+            // Re-checked here on the GUI thread: every put from now on is
+            // announced after this point and clears its path normally.
+            QStringList misses = m_metaPrimeWatcher->result();
+            const qsizetype cachedMeanwhile = misses.removeIf([](const QString& fp) {
+                return MetadataCache::instance().peek(fp).has_value();
+            });
+            TRACE_SLIDE("metadata prime misses n=%d cachedMeanwhile=%d",
+                        int(misses.size()), int(cachedMeanwhile));
             setMetadataOutstanding(misses);
 
             if (m_heldScan) {

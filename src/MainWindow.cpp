@@ -1023,7 +1023,28 @@ void MainWindow::buildToolBar()
         // Tags offered are already scoped to any active selection filter
         // (MediaModel::tagsInDirectory) — narrowing further, not replacing it
         TagFilterDialog dlg(m_model->tagsInDirectory(), m_model->activeTagFilter(), this);
-        if (dlg.exec() == QDialog::Accepted)
+        dlg.setMetadataProgress(m_metaDone, m_metaTotal);
+
+        // Metadata of the scope may still be arriving (cold folder): the
+        // offered tags grow while the dialog is open. Throttled like the
+        // status bar — tagsInDirectory walks the whole scope.
+        QTimer refresh;
+        refresh.setSingleShot(true);
+        refresh.setInterval(200);
+        connect(&refresh, &QTimer::timeout, &dlg, [this, &dlg]() {
+            dlg.setTags(m_model->tagsInDirectory());
+        });
+        const auto conn = connect(m_model, &MediaModel::metadataProgress, &dlg,
+                                  [&dlg, &refresh](int done, int total) {
+            dlg.setMetadataProgress(done, total);
+            if (total == 0)
+                refresh.start(0);      // the final state at once
+            else if (!refresh.isActive())
+                refresh.start();
+        });
+        const int result = dlg.exec();
+        disconnect(conn);
+        if (result == QDialog::Accepted)
             m_model->filterToTags(dlg.checkedTags());   // empty = clears the tag criterion
     });
 
