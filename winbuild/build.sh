@@ -28,6 +28,19 @@ LEXIFTOOL_ROOT=${LEXIFTOOL_ROOT:-$PROJECT/downloads/lexiftool-capi-windows}
     exit 1
 }
 
+# exiflite, the same way (Makefile target exiflite-windows,
+# docker/fetch-exiflite.sh, docker/exiflite.env). lib/libexiflite.a is the
+# MinGW-w64 static archive; cmake/ExifliteTarget.cmake adds EXIFLITE_STATIC
+# and links the zip's lib/libz.a (zlib for MinGW-w64, which exiflite needs)
+# statically too, so neither adds a DLL.
+# The zip's exiflite.dll / exiflite.lib / exiflite_dll.lib are for MSVC users
+# and are not shipped.
+EXIFLITE_ROOT=${EXIFLITE_ROOT:-$PROJECT/downloads/exiflite-windows}
+[ -f "$EXIFLITE_ROOT/lib/libexiflite.a" ] || {
+    echo "ERROR: no exiflite at $EXIFLITE_ROOT -- run 'make exiflite-windows' (docker/fetch-exiflite.sh)" >&2
+    exit 1
+}
+
 # ---------------------------------------------------------------------------
 # Configure. FFMPEG_ROOT points at the headers from deps.sh plus the import
 # libraries generated from Qt's own FFmpeg DLLs by importlibs.sh.
@@ -52,6 +65,7 @@ cmake \
     -DFFMPEG_INCLUDE_DIR="/opt/ffmpeg/include" \
     -DFFMPEG_LIB_DIR="/opt/ffmpeg/lib" \
     -DLEXIFTOOL_ROOT="$LEXIFTOOL_ROOT" \
+    -DEXIFLITE_ROOT="$EXIFLITE_ROOT" \
     -DBV_USE_PREGENERATED_BUILDINFO=ON
 
 # ---------------------------------------------------------------------------
@@ -77,5 +91,17 @@ if x86_64-w64-mingw32-objdump -p "$EXE" | grep -qi 'DLL Name: lexiftool'; then
     exit 1
 fi
 echo "--- lexiftool: linked statically ($(sed -n 2p "$LEXIFTOOL_ROOT/.release" 2>/dev/null || echo "$LEXIFTOOL_ROOT"))"
+
+# exiflite likewise: an exiflite.dll import would mean the DLL's import
+# library was linked instead of the archive.
+if x86_64-w64-mingw32-objdump -p "$EXE" | grep -qi 'DLL Name: exiflite'; then
+    echo "ERROR: blitzview.exe imports exiflite.dll -- exiflite must be linked statically" >&2
+    exit 1
+fi
+if x86_64-w64-mingw32-objdump -p "$EXE" | grep -qi 'DLL Name: zlib'; then
+    echo "ERROR: blitzview.exe imports a zlib DLL -- exiflite's zlib must be linked statically" >&2
+    exit 1
+fi
+echo "--- exiflite: linked statically ($(sed -n 2p "$EXIFLITE_ROOT/.release" 2>/dev/null || echo "$EXIFLITE_ROOT"))"
 
 echo "BUILD OK: $EXE"

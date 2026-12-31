@@ -30,6 +30,17 @@ LEXIFTOOL_ROOT=${LEXIFTOOL_ROOT:-$PROJECT/downloads/lexiftool-capi-linux}
     exit 1
 }
 
+# exiflite, the same way (Makefile target exiflite-linux,
+# docker/fetch-exiflite.sh, docker/exiflite.env). Linked statically
+# (lib/libexiflite.a, plain C99 + libc), so nothing of it lands in app/lib.
+# Its one dependency, zlib, is the system's libz.so.1 (zlib-devel in the
+# image; deploy.sh's is_bundlable() leaves it to the target system).
+EXIFLITE_ROOT=${EXIFLITE_ROOT:-$PROJECT/downloads/exiflite-linux}
+[ -f "$EXIFLITE_ROOT/lib/libexiflite.a" ] || {
+    echo "ERROR: no exiflite at $EXIFLITE_ROOT -- run 'make exiflite-linux' (docker/fetch-exiflite.sh)" >&2
+    exit 1
+}
+
 # ---------------------------------------------------------------------------
 # Configure.
 #
@@ -53,6 +64,7 @@ cmake \
     -DFFMPEG_INCLUDE_DIR="/opt/ffmpeg/include" \
     -DFFMPEG_LIB_DIR="$QT_PREFIX/lib" \
     -DLEXIFTOOL_ROOT="$LEXIFTOOL_ROOT" \
+    -DEXIFLITE_ROOT="$EXIFLITE_ROOT" \
     -DBV_USE_PREGENERATED_BUILDINFO=ON
 
 # ---------------------------------------------------------------------------
@@ -79,5 +91,13 @@ if ldd "$EXE" | grep -q lexiftool; then
     exit 1
 fi
 echo "--- lexiftool: linked statically ($(sed -n 2p "$LEXIFTOOL_ROOT/.release" 2>/dev/null || echo "$LEXIFTOOL_ROOT"))"
+
+# exiflite likewise: a libexiflite.so here would mean the link picked the
+# shared library next to the archive.
+if ldd "$EXE" | grep -q exiflite; then
+    echo "ERROR: blitzview links libexiflite.so -- exiflite must be linked statically" >&2
+    exit 1
+fi
+echo "--- exiflite: linked statically ($(sed -n 2p "$EXIFLITE_ROOT/.release" 2>/dev/null || echo "$EXIFLITE_ROOT"))"
 
 echo "BUILD OK: $EXE"

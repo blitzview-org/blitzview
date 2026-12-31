@@ -23,6 +23,7 @@ identity = $(shell cat $(1)/generated/identity.txt 2>/dev/null || echo Unknown)
 .PHONY: help build release install uninstall deinstall clean \
         build-image build-image-force \
         lexiftool-linux lexiftool-windows lexiftool-macos lexiftool-clean \
+        exiflite-linux exiflite-windows exiflite-macos exiflite-clean \
         windows windows-deploy windows-portable windows-clean \
         linux linux-deploy linux-portable linux-clean \
         macos macos-deploy macos-portable macos-clean \
@@ -47,8 +48,15 @@ DEV_DIR    := build/$(shell echo $(BUILD_TYPE) | tr A-Z a-z)
 # configure (e.g. a local build that has since been removed) cannot linger.
 LEXIFTOOL_ROOT ?= $(if $(shell pkg-config --exists lexiftool 2>/dev/null && echo y),,$(if $(wildcard $(LEXIFTOOL_DOWNLOADS)/lexiftool-capi-linux/lib/liblexiftool.a),$(CURDIR)/$(LEXIFTOOL_DOWNLOADS)/lexiftool-capi-linux))
 
+# The exiflite dependency (cmake/ExifliteTarget.cmake), same scheme: the system
+# installation (pkg-config `exiflite`, e.g. the exiflite-git package) when there
+# is one, otherwise the Linux zip that `make exiflite-linux` fetches. Force an
+# unpacked release zip or a local build with
+#   make build EXIFLITE_ROOT=/path/to/exiflite
+EXIFLITE_ROOT ?= $(if $(shell pkg-config --exists exiflite 2>/dev/null && echo y),,$(if $(wildcard $(EXIFLITE_DOWNLOADS)/exiflite-linux/lib/libexiflite.a),$(CURDIR)/$(EXIFLITE_DOWNLOADS)/exiflite-linux))
+
 build: ## Configure ./build/$(TYPE) and compile BlitzView (TYPE=Debug default)
-	cmake -B $(DEV_DIR) -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) -DLEXIFTOOL_ROOT=$(LEXIFTOOL_ROOT)
+	cmake -B $(DEV_DIR) -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) -DLEXIFTOOL_ROOT=$(LEXIFTOOL_ROOT) -DEXIFLITE_ROOT=$(EXIFLITE_ROOT)
 	cmake --build $(DEV_DIR) --parallel
 
 release: ## Same as 'make build' with TYPE=Release (asserts off, fast)
@@ -171,6 +179,27 @@ lexiftool-clean: ## Remove the fetched lexiftool C API zips (downloads/lexiftool
 	rm -rf $(LEXIFTOOL_DOWNLOADS)/lexiftool-capi-*
 
 # ---------------------------------------------------------------------------
+# exiflite — the fast metadata reader, linked statically on every platform
+# (cmake/ExifliteTarget.cmake). Exactly like lexiftool above: the release zip
+# pinned in docker/exiflite.env, fetched on the HOST by docker/fetch-exiflite.sh
+# into downloads/exiflite-<platform>/ and handed to the builds as
+# EXIFLITE_ROOT; EXIFLITE_REFRESH=1 forces a new download.
+# ---------------------------------------------------------------------------
+EXIFLITE_DOWNLOADS := downloads
+
+exiflite-linux: ## Fetch the pinned exiflite zip for the Linux portable build
+	@sh docker/fetch-exiflite.sh linux $(EXIFLITE_DOWNLOADS)/exiflite-linux
+
+exiflite-windows: ## Fetch the pinned exiflite zip for the Windows portable build
+	@sh docker/fetch-exiflite.sh windows $(EXIFLITE_DOWNLOADS)/exiflite-windows
+
+exiflite-macos: ## Fetch the pinned exiflite zip for the macOS portable build
+	@sh docker/fetch-exiflite.sh macos $(EXIFLITE_DOWNLOADS)/exiflite-macos
+
+exiflite-clean: ## Remove the fetched exiflite zips (downloads/exiflite-*)
+	rm -rf $(EXIFLITE_DOWNLOADS)/exiflite-*
+
+# ---------------------------------------------------------------------------
 # Windows build (cross-compile via MinGW, see winbuild/ and cmake/toolchain-mingw.cmake)
 # ---------------------------------------------------------------------------
 WIN_TYPE    ?= Release
@@ -182,7 +211,7 @@ WIN_DIST    := dist/windows
 # dirty state and build time. cmake/GenerateBuildInfo.cmake is the single
 # generation script for both platforms.
 
-windows: build-image lexiftool-windows $(WIN_DIR)/icon.ico ## Cross-build blitzview.exe into ./build/windows
+windows: build-image lexiftool-windows exiflite-windows $(WIN_DIR)/icon.ico ## Cross-build blitzview.exe into ./build/windows
 	@if [ -f $(WIN_DIR)/CMakeCache.txt ] && \
 	    [ "$$(stat -c '%u' $(WIN_DIR)/CMakeCache.txt)" != "$$(id -u)" ]; then \
 	    echo "$(WIN_DIR) owned by a different user, removing it ..."; \
@@ -198,6 +227,7 @@ windows: build-image lexiftool-windows $(WIN_DIR)/icon.ico ## Cross-build blitzv
 	    -e BUILD_DIR=/project/$(WIN_DIR) \
 	    -e BUILD_TYPE=$(WIN_TYPE) \
 	    -e LEXIFTOOL_ROOT=/project/$(LEXIFTOOL_DOWNLOADS)/lexiftool-capi-windows \
+	    -e EXIFLITE_ROOT=/project/$(EXIFLITE_DOWNLOADS)/exiflite-windows \
 	    $(BUILD_IMAGE) sh /project/winbuild/build.sh
 
 # The launcher's Explorer icon. Generated from the app icon rather than
@@ -220,6 +250,7 @@ windows-deploy: windows ## Bundle Qt DLLs + plugins into build/windows/BlitzView
 	    -e PROJECT=/project \
 	    -e BUILD_DIR=/project/$(WIN_DIR) \
 	    -e LEXIFTOOL_ROOT=/project/$(LEXIFTOOL_DOWNLOADS)/lexiftool-capi-windows \
+	    -e EXIFLITE_ROOT=/project/$(EXIFLITE_DOWNLOADS)/exiflite-windows \
 	    $(BUILD_IMAGE) sh /project/winbuild/deploy.sh
 
 windows-portable: windows-deploy ## Zip the portable package into dist/windows/
@@ -240,7 +271,7 @@ LINUX_TYPE  ?= Release
 LINUX_DIR   := build/linux
 LINUX_DIST  := dist/linux
 
-linux: build-image lexiftool-linux ## Build blitzview into ./build/linux
+linux: build-image lexiftool-linux exiflite-linux ## Build blitzview into ./build/linux
 	@if [ -f $(LINUX_DIR)/CMakeCache.txt ] && \
 	    [ "$$(stat -c '%u' $(LINUX_DIR)/CMakeCache.txt)" != "$$(id -u)" ]; then \
 	    echo "$(LINUX_DIR) owned by a different user, removing it ..."; \
@@ -256,6 +287,7 @@ linux: build-image lexiftool-linux ## Build blitzview into ./build/linux
 	    -e BUILD_DIR=/project/$(LINUX_DIR) \
 	    -e BUILD_TYPE=$(LINUX_TYPE) \
 	    -e LEXIFTOOL_ROOT=/project/$(LEXIFTOOL_DOWNLOADS)/lexiftool-capi-linux \
+	    -e EXIFLITE_ROOT=/project/$(EXIFLITE_DOWNLOADS)/exiflite-linux \
 	    $(BUILD_IMAGE) sh /project/linuxbuild/build.sh
 
 linux-deploy: linux ## Bundle Qt + FFmpeg libs + plugins into build/linux/BlitzView
@@ -264,6 +296,7 @@ linux-deploy: linux ## Bundle Qt + FFmpeg libs + plugins into build/linux/BlitzV
 	    -e PROJECT=/project \
 	    -e BUILD_DIR=/project/$(LINUX_DIR) \
 	    -e LEXIFTOOL_ROOT=/project/$(LEXIFTOOL_DOWNLOADS)/lexiftool-capi-linux \
+	    -e EXIFLITE_ROOT=/project/$(EXIFLITE_DOWNLOADS)/exiflite-linux \
 	    $(BUILD_IMAGE) sh /project/linuxbuild/deploy.sh
 
 linux-portable: linux-deploy ## Tar.gz the portable package into dist/linux/
@@ -294,9 +327,10 @@ MACOS_DIR       := build/macos
 MACOS_DIST      := dist/macos
 QT_MACOS_PREFIX ?=
 
-macos: lexiftool-macos $(MACOS_DIR)/BlitzView.icns ## Build BlitzView.app into ./build/macos (native macOS host; set QT_MACOS_PREFIX)
+macos: lexiftool-macos exiflite-macos $(MACOS_DIR)/BlitzView.icns ## Build BlitzView.app into ./build/macos (native macOS host; set QT_MACOS_PREFIX)
 	@BUILD_DIR=$(CURDIR)/$(MACOS_DIR) BUILD_TYPE=$(MACOS_TYPE) QT_MACOS_PREFIX=$(QT_MACOS_PREFIX) \
 	    LEXIFTOOL_ROOT=$(CURDIR)/$(LEXIFTOOL_DOWNLOADS)/lexiftool-capi-macos \
+	    EXIFLITE_ROOT=$(CURDIR)/$(EXIFLITE_DOWNLOADS)/exiflite-macos \
 	    sh macbuild/build.sh
 
 # Must be named BlitzView.icns, not e.g. icon.icns: CMake's MACOSX_PACKAGE_LOCATION
@@ -326,6 +360,7 @@ $(MACOS_DIR):
 macos-deploy: macos ## Bundle Qt frameworks + FFmpeg dylibs + licenses into build/macos/BlitzView/
 	@BUILD_DIR=$(CURDIR)/$(MACOS_DIR) QT_MACOS_PREFIX=$(QT_MACOS_PREFIX) \
 	    LEXIFTOOL_ROOT=$(CURDIR)/$(LEXIFTOOL_DOWNLOADS)/lexiftool-capi-macos \
+	    EXIFLITE_ROOT=$(CURDIR)/$(EXIFLITE_DOWNLOADS)/exiflite-macos \
 	    sh macbuild/deploy.sh
 
 # Same two-level idea as Windows/Linux: BlitzView/ contains BlitzView.app

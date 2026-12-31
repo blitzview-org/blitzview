@@ -24,7 +24,8 @@ fi
 for f in BlitzView/GPL-3.0.txt Qt/LGPL-3.0.txt Qt/THIRD-PARTY.txt FFmpeg/LGPL-2.1.txt \
          ICU/LICENSE xorg/COPYING libxkbcommon/LICENSE \
          kimageformats/LGPL-2.0-or-later.txt \
-         lexiftool/LICENSE lexiftool/LICENSE-THIRD-PARTY lexiftool/licenses/lua.txt; do
+         lexiftool/LICENSE lexiftool/LICENSE-THIRD-PARTY lexiftool/licenses/lua.txt \
+         exiflite/LICENSE exiflite/LICENSE-THIRD-PARTY; do
     [ -s "$PORTABLE_DIR/licenses/$f" ] || { echo "MISSING licenses/$f"; exit 1; }
 done
 echo "licenses OK"

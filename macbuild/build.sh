@@ -17,6 +17,7 @@ BUILD_TYPE=${BUILD_TYPE:-Release}
 QT_MACOS_PREFIX=${QT_MACOS_PREFIX:?"set QT_MACOS_PREFIX to the aqtinstall Qt macOS prefix (e.g. \$HOME/Qt/6.8.3/macos)"}
 FFMPEG_INCLUDE_DIR=${FFMPEG_INCLUDE_DIR:-$BUILD_DIR/ffmpeg-include}
 LEXIFTOOL_ROOT=${LEXIFTOOL_ROOT:-$PROJECT/downloads/lexiftool-capi-macos}
+EXIFLITE_ROOT=${EXIFLITE_ROOT:-$PROJECT/downloads/exiflite-macos}
 
 mkdir -p "$BUILD_DIR"
 
@@ -36,6 +37,20 @@ lipo -archs "$LEXIFTOOL_ROOT/lib/liblexiftool.a"
 case " $(lipo -archs "$LEXIFTOOL_ROOT/lib/liblexiftool.a") " in
     *' x86_64 '*) case " $(lipo -archs "$LEXIFTOOL_ROOT/lib/liblexiftool.a") " in *' arm64 '*) : ;; *) echo "ERROR: liblexiftool.a lacks the arm64 slice" >&2; exit 1 ;; esac ;;
     *) echo "ERROR: liblexiftool.a lacks the x86_64 slice" >&2; exit 1 ;;
+esac
+
+# ---------------------------------------------------------------------------
+# exiflite -- the fast metadata reader, linked statically, the same way
+# (docker/exiflite.env, docker/fetch-exiflite.sh); its macOS zip's
+# lib/libexiflite.a is a universal (x86_64 + arm64) archive too.
+# ---------------------------------------------------------------------------
+sh "$PROJECT/docker/fetch-exiflite.sh" macos "$EXIFLITE_ROOT"
+
+echo "--- exiflite static archive architectures:"
+lipo -archs "$EXIFLITE_ROOT/lib/libexiflite.a"
+case " $(lipo -archs "$EXIFLITE_ROOT/lib/libexiflite.a") " in
+    *' x86_64 '*) case " $(lipo -archs "$EXIFLITE_ROOT/lib/libexiflite.a") " in *' arm64 '*) : ;; *) echo "ERROR: libexiflite.a lacks the arm64 slice" >&2; exit 1 ;; esac ;;
+    *) echo "ERROR: libexiflite.a lacks the x86_64 slice" >&2; exit 1 ;;
 esac
 
 # ---------------------------------------------------------------------------
@@ -156,7 +171,8 @@ cmake \
     -DCMAKE_PREFIX_PATH="$QT_MACOS_PREFIX" \
     -DFFMPEG_INCLUDE_DIR="$FFMPEG_INCLUDE_DIR" \
     -DFFMPEG_LIB_DIR="$QT_MACOS_PREFIX/lib" \
-    -DLEXIFTOOL_ROOT="$LEXIFTOOL_ROOT"
+    -DLEXIFTOOL_ROOT="$LEXIFTOOL_ROOT" \
+    -DEXIFLITE_ROOT="$EXIFLITE_ROOT"
 
 echo "--- building:"
 cmake --build "$BUILD_DIR" --parallel
@@ -189,5 +205,12 @@ if otool -L "$EXE" | grep -q lexiftool; then
     exit 1
 fi
 echo "--- lexiftool: linked statically ($(sed -n 2p "$LEXIFTOOL_ROOT/.release" 2>/dev/null || echo "$LEXIFTOOL_ROOT"))"
+
+# exiflite likewise (a libexiflite dylib here = the dylib next to the archive).
+if otool -L "$EXE" | grep -q exiflite; then
+    echo "ERROR: BlitzView links libexiflite.dylib -- exiflite must be linked statically" >&2
+    exit 1
+fi
+echo "--- exiflite: linked statically ($(sed -n 2p "$EXIFLITE_ROOT/.release" 2>/dev/null || echo "$EXIFLITE_ROOT"))"
 
 echo "BUILD OK: $APP"

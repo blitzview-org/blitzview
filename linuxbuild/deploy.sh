@@ -16,6 +16,8 @@ PORTABLE_DIR=${PORTABLE_DIR:-$BUILD_DIR/BlitzView}
 DEPLOY_DIR=$PORTABLE_DIR/app
 # The unpacked lexiftool C API zip (see build.sh); its license texts ship.
 LEXIFTOOL_ROOT=${LEXIFTOOL_ROOT:-$PROJECT/downloads/lexiftool-capi-linux}
+# The unpacked exiflite zip (see build.sh); its license texts ship.
+EXIFLITE_ROOT=${EXIFLITE_ROOT:-$PROJECT/downloads/exiflite-linux}
 
 QT_PREFIX="/opt/qt/$QT_VERSION/gcc_64"
 
@@ -236,12 +238,16 @@ FFMPEG_LIBS=$(ls "$DEPLOY_DIR"/lib/libav*.so.*.*.* "$DEPLOY_DIR"/lib/libsw*.so.*
 # to the unpacked zip (its second line is the asset name).
 LEXIFTOOL_VERSION=$(sed -n '2s/^lexiftool-capi-[a-z]*-\(.*\)\.zip$/\1/p' "$LEXIFTOOL_ROOT/.release" 2>/dev/null || true)
 [ -n "$LEXIFTOOL_VERSION" ] || { echo "ERROR: cannot read the lexiftool version from $LEXIFTOOL_ROOT/.release" >&2; exit 1; }
+# The exiflite identity, the same way (docker/fetch-exiflite.sh's stamp).
+EXIFLITE_VERSION=$(sed -n '2s/^exiflite-[a-z]*-\(.*\)\.zip$/\1/p' "$EXIFLITE_ROOT/.release" 2>/dev/null || true)
+[ -n "$EXIFLITE_VERSION" ] || { echo "ERROR: cannot read the exiflite version from $EXIFLITE_ROOT/.release" >&2; exit 1; }
 sed -e "s/@QT_VERSION@/$QT_VERSION/g" \
     -e "s/@QT_SERIES@/$QT_SERIES/g" \
     -e "s/@ICU_VERSION@/$ICU_VERSION/g" \
     -e "s/@FFMPEG_LIBS@/$FFMPEG_LIBS/g" \
     -e "s/@KF_VERSION@/$KF_VERSION/g" \
     -e "s/@LEXIFTOOL_VERSION@/$LEXIFTOOL_VERSION/g" \
+    -e "s/@EXIFLITE_VERSION@/$EXIFLITE_VERSION/g" \
     "$PROJECT/licenses/README-linux.txt.in" > "$PORTABLE_DIR/licenses/README.txt"
 if grep -q '@[A-Z_]*@' "$PORTABLE_DIR/licenses/README.txt"; then
     echo "ERROR: unsubstituted placeholder in licenses/README.txt" >&2
@@ -276,6 +282,19 @@ done
 mkdir -p "$PORTABLE_DIR/licenses/lexiftool"
 cp "$LEXIFTOOL_ROOT/LICENSE" "$LEXIFTOOL_ROOT/LICENSE-THIRD-PARTY" "$PORTABLE_DIR/licenses/lexiftool/"
 cp -r "$LEXIFTOOL_ROOT/licenses" "$PORTABLE_DIR/licenses/lexiftool/licenses"
+
+# exiflite -- linked statically as well; its LICENSE (Artistic License /
+# GPL-1.0-or-later, as Perl, with ExifTool's copyright notice) and
+# LICENSE-THIRD-PARTY (zlib's notice; exiflite needs zlib) come from the
+# fetched release zip, like lexiftool's.
+for f in LICENSE LICENSE-THIRD-PARTY; do
+    [ -s "$EXIFLITE_ROOT/$f" ] || {
+        echo "ERROR: $EXIFLITE_ROOT/$f is missing -- the package must not ship without it" >&2
+        exit 1
+    }
+done
+mkdir -p "$PORTABLE_DIR/licenses/exiflite"
+cp "$EXIFLITE_ROOT/LICENSE" "$EXIFLITE_ROOT/LICENSE-THIRD-PARTY" "$PORTABLE_DIR/licenses/exiflite/"
 find "$PORTABLE_DIR/licenses" -type f | sort
 
 # ---------------------------------------------------------------------------

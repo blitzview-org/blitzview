@@ -796,9 +796,9 @@ private:
                     (long long)w.exif.metaEndOffset, (long long)w.exif.sofOffset);
 
         if (!w.exif.data.isEmpty() && (w.exif.imageWidth <= 0 || w.exif.imageHeight <= 0)) {
-            // Fallback: exiflite found no SOF within its 1 MB prefix walk
-            // (segment chain broken, or more than 1 MB of metadata before
-            // the frame) — QImageReader's header probe. Reads the whole
+            // Fallback: exiflite reported no SOF dimensions (segment chain
+            // broken before the frame, or ImageWidth answered from a group
+            // other than File) — QImageReader's header probe. Reads the whole
             // file — must stay rare; the trace line proves it. The bytes
             // are kept as the item's full read (w.mem), so a full decode
             // that follows does not read the file a second time.

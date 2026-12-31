@@ -46,6 +46,21 @@ full text):
                      lexiftool/LICENSE-THIRD-PARTY and lexiftool/licenses/.
                      Source: https://github.com/blitzview-org/lexiftool
                      (ExifTool: https://exiftool.org/)
+  exiflite @EXIFLITE_VERSION@
+                  — Artistic License 1.0 (Perl) OR GNU GPL v1 or later;
+                     used in BlitzView under the GPL (version 3, see
+                     BlitzView/GPL-3.0.txt, via the GPL's "or any later
+                     version" clause)  exiflite/LICENSE
+                     A fast, read-only metadata reader in C by Oliver
+                     Schmidt that reproduces ExifTool's answers (Copyright
+                     2003-2026 Phil Harvey), linked statically into the
+                     BlitzView executable.
+                     Source: https://github.com/blitzview-org/exiflite
+                     exiflite needs zlib (Copyright Jean-loup Gailly and
+                     Mark Adler, zlib license), which is linked statically
+                     into the BlitzView executable as well; its notice is
+                     in exiflite/LICENSE-THIRD-PARTY.
+                     Source: https://zlib.net/
   MinGW/GCC runtime (libstdc++.dll, libgcc_s_seh.dll)
                      — GNU GPL v3 + GCC Runtime Library Exception 3.1
                      mingw-runtime/GCC-RUNTIME-LIBRARY-EXCEPTION-3.1.txt

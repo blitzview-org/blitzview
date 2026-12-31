@@ -48,6 +48,19 @@ full text):
                      lexiftool/LICENSE-THIRD-PARTY and lexiftool/licenses/.
                      Source: https://github.com/blitzview-org/lexiftool
                      (ExifTool: https://exiftool.org/)
+  exiflite @EXIFLITE_VERSION@
+                  — Artistic License 1.0 (Perl) OR GNU GPL v1 or later;
+                     used in BlitzView under the GPL (version 3, see
+                     BlitzView/GPL-3.0.txt, via the GPL's "or any later
+                     version" clause)  exiflite/LICENSE
+                     A fast, read-only metadata reader in C by Oliver
+                     Schmidt that reproduces ExifTool's answers (Copyright
+                     2003-2026 Phil Harvey), linked statically into the
+                     BlitzView executable.
+                     Source: https://github.com/blitzview-org/exiflite
+                     exiflite needs zlib (zlib license, notice in
+                     exiflite/LICENSE-THIRD-PARTY), which BlitzView takes
+                     from the system (libz.so.1); it is not shipped.
   libxkbcommon    — MIT                         libxkbcommon/LICENSE
                      Source: https://github.com/xkbcommon/libxkbcommon
   X.Org / freedesktop.org libraries              xorg/COPYING

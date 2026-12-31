@@ -31,8 +31,9 @@ packages yet.
   folders, plus automatic detection of USB drives and other removable media.
 - **Fullscreen viewer** for images and videos, with zoom and pan.
 - **Metadata** via [lexiftool](https://github.com/blitzview-org/lexiftool)
-  (ExifTool as an in-process library): capture time, and user tags you can
-  edit, assign, and filter by.
+  (ExifTool as an in-process library), with
+  [exiflite](https://github.com/blitzview-org/exiflite) as the fast path for
+  JPEG headers: capture time, and user tags you can edit, assign, and filter by.
 - **Video thumbnails** extracted with [FFmpeg](https://ffmpeg.org/).
 - Live sync: the view follows changes on disk while it is open.
 
@@ -43,7 +44,12 @@ MultimediaWidgets, OpenGLWidgets, Concurrent — plus DBus on Linux),
 **[FFmpeg](https://ffmpeg.org/)** development headers, the
 **[lexiftool](https://github.com/blitzview-org/lexiftool) C API** (an unpacked
 `lexiftool-capi-<platform>-*.zip` release passed as `-DLEXIFTOOL_ROOT=<dir>`,
-or a system package providing `lexiftool.pc`),
+or a system package providing `lexiftool.pc`), the
+**[exiflite](https://github.com/blitzview-org/exiflite) library** (an unpacked
+`exiflite-<platform>-*.zip` release passed as `-DEXIFLITE_ROOT=<dir>`, or a
+system package providing `exiflite.pc`; its static library needs
+[zlib](https://zlib.net/) — on Linux and macOS the system's development
+files, on Windows the zip ships one),
 **[CMake](https://cmake.org/) ≥ 3.19**, and a C++17 compiler.
 
 ```sh
@@ -53,16 +59,17 @@ make release
 ```
 
 This configures and builds `build/release/blitzview` against the system
-lexiftool package (pkg-config `lexiftool`). Without one, run
-`make lexiftool-linux` once — it downloads the pinned C API release into
-`downloads/`, which the build then picks up — or point the build at an
-unpacked lexiftool C API release:
-`make release LEXIFTOOL_ROOT=/path/to/lexiftool-capi`. Plain CMake works just
-as well — `build/` holds one subdirectory per build type, so give it its own:
+lexiftool and exiflite packages (pkg-config `lexiftool`, `exiflite`). Without
+them, run `make lexiftool-linux` / `make exiflite-linux` once — they download
+the pinned releases into `downloads/`, which the build then picks up — or
+point the build at unpacked releases:
+`make release LEXIFTOOL_ROOT=/path/to/lexiftool-capi EXIFLITE_ROOT=/path/to/exiflite`.
+Plain CMake works just as well — `build/` holds one subdirectory per build
+type, so give it its own:
 
 ```sh
 cmake -B build/release -DCMAKE_BUILD_TYPE=Release -DLEXIFTOOL_ROOT=/path/to/lexiftool-capi \
-    && cmake --build build/release
+    -DEXIFLITE_ROOT=/path/to/exiflite && cmake --build build/release
 ```
 
 To install system-wide on Linux (binary, desktop entry and icons):
@@ -85,20 +92,21 @@ See the `Makefile` for the other targets — `make build` for a Debug build in
 Linux/Windows targets cross-build inside a container and therefore need
 **[podman](https://podman.io/)** plus a one-time `make build-image`; the macOS
 target instead requires running natively on a Mac. The portable targets
-download the lexiftool C API release pinned in `docker/lexiftool.env` into
-`downloads/` on first use (`curl` + `unzip`); after that they build offline.
+download the lexiftool C API and exiflite releases pinned in
+`docker/lexiftool.env` and `docker/exiflite.env` into `downloads/` on first
+use (`curl` + `unzip`); after that they build offline.
 
 Runtime dependencies:
 
-- **None for metadata in the portable packages**: lexiftool is linked
-  statically into the BlitzView executable there (Lua and its other
-  components included), so neither ExifTool, Perl nor a lexiftool package
-  needs to be installed.
-- A build of your own against the system lexiftool package (the default of
-  `make build` / `make release` when pkg-config finds it) links it
-  dynamically; that package — including its Lua modules — must then stay
-  installed. Builds against a C API release zip (`LEXIFTOOL_ROOT`) link it
-  statically like the portable packages.
+- **None for metadata in the portable packages**: lexiftool and exiflite are
+  linked statically into the BlitzView executable there (lexiftool's Lua and
+  its other components included), so neither ExifTool, Perl nor a lexiftool
+  or exiflite package needs to be installed.
+- A build of your own against the system lexiftool / exiflite packages (the
+  default of `make build` / `make release` when pkg-config finds them) links
+  them dynamically; those packages — including lexiftool's Lua modules — must
+  then stay installed. Builds against release zips (`LEXIFTOOL_ROOT`,
+  `EXIFLITE_ROOT`) link them statically like the portable packages.
 - Optional: [KImageFormats](https://invent.kde.org/frameworks/kimageformats) for
   additional image format plugins. The portable BlitzView packages already 
   bundle the subset of those plugins that needs no extra codec libraries.
@@ -118,10 +126,13 @@ PARTICULAR PURPOSE.
 
 BlitzView links dynamically against Qt (LGPL v3) and FFmpeg (LGPL v2.1), and
 statically against [lexiftool](https://github.com/blitzview-org/lexiftool),
-a port of Phil Harvey's [ExifTool](https://exiftool.org/) by Oliver Schmidt
-(Artistic License 1.0 OR GPL-1.0-or-later, the Perl license; used here under
-the GPL). The license texts of every bundled third-party component, together
-with the corresponding source offers, are in [`./licenses/`](licenses/) and
-ship inside the portable packages; lexiftool's own texts (its `LICENSE`,
-`LICENSE-THIRD-PARTY` and the notices of the components embedded in the
-library) are taken from the lexiftool release zip at packaging time.
+a port of Phil Harvey's [ExifTool](https://exiftool.org/) by Oliver Schmidt,
+and [exiflite](https://github.com/blitzview-org/exiflite), a fast reader with
+ExifTool's answers by Oliver Schmidt (both Artistic License 1.0 OR
+GPL-1.0-or-later, the Perl license; used here under the GPL). The license
+texts of every bundled third-party component, together with the corresponding
+source offers, are in [`./licenses/`](licenses/) and ship inside the portable
+packages; lexiftool's and exiflite's own texts (their `LICENSE` and
+`LICENSE-THIRD-PARTY` — for exiflite zlib's notice — and for lexiftool the
+notices of the components embedded in the library) are taken from the release
+zips at packaging time.

@@ -23,15 +23,17 @@ name: Build portable apps
 # `pattern: portable-*` + `merge-multiple: true`, which restores the layout
 # their release globs expect.
 #
-# The lexiftool C API (metadata, linked statically) is NOT part of the
-# builder image: the Makefile's platform targets fetch the release zip pinned
-# in docker/lexiftool.env on the runner itself (docker/fetch-lexiftool.sh),
-# so no job below has an explicit step for it. Deliberately not cached with
-# actions/cache either -- while the pin is the rolling latest-dev
-# pre-release, the asset changes under an unchanged key, and a cached copy
-# would silently freeze an old build; the zips are 13-26 MB. GH_TOKEN is
-# passed so the API call that resolves the pre-release's asset name counts
-# against the authenticated rate limit, not the runner IP's shared 60/hour.
+# The lexiftool C API and exiflite (metadata, both linked statically) are NOT
+# part of the builder image: the Makefile's platform targets fetch the release
+# zips pinned in docker/lexiftool.env and docker/exiflite.env on the runner
+# itself (docker/fetch-lexiftool.sh, docker/fetch-exiflite.sh), so no job
+# below has an explicit step for them. Deliberately not cached with
+# actions/cache either -- while a pin is the rolling latest-dev
+# pre-release (lexiftool), the asset changes under an unchanged key, and a
+# cached copy would silently freeze an old build; the zips are 0.3-26 MB.
+# GH_TOKEN is passed so the API calls that resolve the asset names (every
+# exiflite release, lexiftool's pre-release) count against the
+# authenticated rate limit, not the runner IP's shared 60/hour.
 on:
   workflow_call:
 
@@ -79,9 +81,10 @@ jobs:
       # bind-mounted checkout at build time (see docker/Dockerfile). Never
       # COPY a file from elsewhere into the image without adding it here, or
       # edits to it will silently hit the cache and be ignored. The converse
-      # holds for docker/lexiftool.env and docker/fetch-lexiftool.sh: they
-      # live in docker/ but are NOT in the image and NOT in this key, so a
-      # lexiftool bump never triggers an image rebuild.
+      # holds for docker/lexiftool.env, docker/exiflite.env and their fetch
+      # scripts: they live in docker/ but are NOT in the image and NOT in
+      # this key, so a lexiftool or exiflite bump never triggers an image
+      # rebuild.
       - name: Compute builder image cache key
         id: key
         run: |
@@ -118,7 +121,7 @@ jobs:
 
       - name: Build portable package
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }} # for docker/fetch-lexiftool.sh, see the header
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }} # for docker/fetch-{lexiftool,exiflite}.sh, see the header
         run: make ${{ matrix.platform }}-portable PODMAN=docker BUILD_IMAGE=blitzview-build
 
       - name: Smoke test
@@ -183,8 +186,9 @@ jobs:
         if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
         run: macbuild/fetch-ffmpeg-headers.sh build/macos/ffmpeg-include
 
-      # macbuild/build.sh fetches the pinned lexiftool C API zip itself
-      # (docker/fetch-lexiftool.sh, universal x86_64+arm64 static archive);
+      # macbuild/build.sh fetches the pinned lexiftool C API and exiflite
+      # zips itself (docker/fetch-lexiftool.sh, docker/fetch-exiflite.sh,
+      # universal x86_64+arm64 static archives);
       # GH_TOKEN as in the Linux/Windows job above.
       - name: Build portable package
         env:

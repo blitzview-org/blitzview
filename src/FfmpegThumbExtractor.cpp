@@ -11,10 +11,25 @@ extern "C" {
 #include <QRegularExpression>
 #include <QTransform>
 #include <cmath>
+#include <memory>
 
-#include "exiflite.h"
+#include <exiflite.h>
 
 namespace {
+
+struct ExifliteFree {
+    void operator()(exiflite* h) const { exiflite_free(h); }
+};
+
+// The handle that reads a video's exported XMP packet for XMP:Subject — one
+// per thread (a handle is not thread-safe; the library has no global state),
+// created lazily, reused for packet after packet.
+exiflite* xmpSubjectHandle()
+{
+    static constexpr exiflite_tagid kTags[] = { EXIFLITE_XMP_Subject };
+    thread_local std::unique_ptr<exiflite, ExifliteFree> h(exiflite_new(1, kTags, 0));
+    return h.get();
+}
 
 // The format-level metadata (see VideoMetaResult in the header).
 void readFormatMetadata(AVFormatContext* fmt, bool xmpExported, VideoMetaResult& meta)
@@ -99,21 +114,22 @@ void readFormatMetadata(AVFormatContext* fmt, bool xmpExported, VideoMetaResult&
     QStringList subjects;
     const AVDictionaryEntry* xmp = av_dict_get(fmt->metadata, "xmp", nullptr, 0);
     if (xmp && xmp->value) {
-        const size_t len = strlen(xmp->value);
-        QByteArray buf(int(qMin<size_t>(len + 1, 64 * 1024)), Qt::Uninitialized);
-        int count = 0;
-        size_t used = 0;
-        if (exiflite_xmp_subjects(xmp->value, len, buf.data(), size_t(buf.size()),
-                                   &count, &used) != EXIFLITE_XMP_OK) {
-            meta.reason = "XMP not understood";
+        // The packet is read the way ExifTool reads an .xmp file; Subject
+        // must be exact (present with ExifTool's value, or certainly absent)
+        // — otherwise the file goes to lexiftool.
+        exiflite* h = xmpSubjectHandle();
+        const int rc = h ? exiflite_read_mem(h, xmp->value, strlen(xmp->value)) : EXIFLITE_E_NOMEM;
+        const exiflite_info* r = h ? exiflite_result(h) : nullptr;
+        if (rc < 0 || rc == EXIFLITE_UNSUPPORTED || !r || r->ntags < 1 || !r->tags[0].exact) {
+            meta.reason = r && r->ntags > 0 && r->tags[0].reason ? r->tags[0].reason
+                                                                   : "XMP not understood";
             return;
         }
-        const char* p = buf.constData();
-        for (int i = 0; i < count; ++i) {
-            const QString v = QString::fromUtf8(p).trimmed();
+        const exiflite_tag& t = r->tags[0];
+        for (size_t i = 0; i < t.count; ++i) {
+            const QString v = QString::fromUtf8(t.value[i].s, qsizetype(t.value[i].len)).trimmed();
             if (!v.isEmpty())
                 subjects.append(v);
-            p += strlen(p) + 1;
         }
     }
 
