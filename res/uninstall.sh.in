@@ -1,0 +1,20 @@
+#!/bin/sh
+# Removes what `make install` put into this prefix. Installed as
+# <prefix>/share/blitzview/uninstall.sh; the prefix is taken from the
+# script's own location.
+# Template: `make install` replaces the @FILES@ line with the installed
+# files, one per line, relative to the prefix.
+
+cd "$(dirname "$0")/../.." || exit 1
+
+while IFS= read -r f; do
+    if [ -f "$f" ] || [ -L "$f" ]; then
+        echo "rm $PWD/$f"
+        rm -f "$f"
+    fi
+done <<'END_OF_FILES'
+@FILES@
+END_OF_FILES
+
+rmdir share/blitzview 2>/dev/null && echo "rmdir $PWD/share/blitzview"
+exit 0

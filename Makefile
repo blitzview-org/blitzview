@@ -65,7 +65,18 @@ release: ## Same as 'make build' with TYPE=Release (asserts off, fast)
 # packaging with `make install PREFIX=/usr DESTDIR=/tmp/pkg`.
 # Run as root (`sudo make install`), nothing is built — that would leave
 # root-owned files in build/release — the existing Release build is installed.
+#
+# install also puts an uninstaller into the installed tree,
+# share/blitzview/uninstall.sh (from res/uninstall.sh.in, with the list of
+# installed files relative to the prefix), which removes BlitzView again
+# without a build directory or a checkout; uninstall (same PREFIX) runs it.
+# A staged install (DESTDIR, as packaging uses it) gets none: the package
+# manager removes what it installed.
 PREFIX ?= /usr/local
+# PREFIX without a trailing slash: the uninstaller's file list is the
+# install manifest made relative to "$(BV_PREFIX)/"
+BV_PREFIX = $(patsubst %/,%,$(PREFIX))
+UNINSTALLER = share/blitzview/uninstall.sh
 
 # "sudo " when the nearest existing parent of $(DESTDIR)$(PREFIX) is not
 # writable and we are not root.
@@ -81,29 +92,44 @@ install: ## Build Release as you, install system-wide (sudo only when needed; PR
 	    echo "No Release build in build/release -- run 'make install' as your user (it asks for sudo itself)."; \
 	    exit 1; \
 	fi
-	@SUDO=$$($(call bv_sudo_for,$(DESTDIR)$(PREFIX))); \
-	if [ -n "$$SUDO" ]; then echo "Installing to $(DESTDIR)$(PREFIX) needs root -- using sudo."; fi; \
-	$$SUDO cmake --install build/release --prefix $(PREFIX)
+	@SUDO=$$($(call bv_sudo_for,$(DESTDIR)$(BV_PREFIX))); \
+	if [ -n "$$SUDO" ]; then echo "Installing to $(DESTDIR)$(BV_PREFIX) needs root -- using sudo."; fi; \
+	$$SUDO env DESTDIR="$(DESTDIR)" cmake --install build/release --prefix "$(BV_PREFIX)" || exit 1; \
+	[ -z "$(DESTDIR)" ] || exit 0; \
+	tmp=$$(mktemp) && trap 'rm -f "$$tmp" "$$tmp.files"' EXIT && \
+	{ awk -v p="$(BV_PREFIX)/" 'index($$0, p) != 1 { print "not under the prefix: " $$0 > "/dev/stderr"; bad = 1; next } \
+	      { print substr($$0, length(p) + 1) } END { exit bad }' build/release/install_manifest.txt && \
+	  echo "$(UNINSTALLER)"; } > "$$tmp.files" && \
+	awk -v list="$$tmp.files" '$$0 == "@FILES@" { while ((getline l < list) > 0) print l; next } { print }' \
+	    res/uninstall.sh.in > "$$tmp" && \
+	$$SUDO mkdir -p "$(BV_PREFIX)/$(dir $(UNINSTALLER))" && \
+	$$SUDO cp "$$tmp" "$(BV_PREFIX)/$(UNINSTALLER)" && \
+	$$SUDO chmod 755 "$(BV_PREFIX)/$(UNINSTALLER)" && \
+	echo "-- Installing: $(BV_PREFIX)/$(UNINSTALLER)"
 
-# Like install, uninstall asks for sudo itself: removing a file needs write
-# access to its directory, so every installed entry's directory is checked
-# (not just the first -- /usr/local/share/applications may be world-writable
-# while /usr/local/bin is not).
-uninstall: ## Remove the files listed in build/release/install_manifest.txt (sudo only when needed)
-	@m=build/release/install_manifest.txt; \
-	if [ ! -f $$m ]; then \
-	    echo "No $$m -- run 'make install' first"; \
+# uninstall runs the installed uninstaller, through sudo when needed:
+# removing a file needs write access to its directory, so every installed
+# file's directory is checked (not just the first --
+# /usr/local/share/applications may be world-writable while /usr/local/bin
+# is not); the file list is the one in the uninstaller.
+uninstall: ## Remove the install under PREFIX with its share/blitzview/uninstall.sh (sudo only when needed)
+	@u="$(BV_PREFIX)/$(UNINSTALLER)"; \
+	if [ ! -f "$$u" ]; then \
+	    echo "No $$u -- nothing installed under $(BV_PREFIX) by this 'make install'."; \
+	    if [ -f build/release/install_manifest.txt ]; then \
+	        echo "An older install (without uninstaller) is listed in build/release/install_manifest.txt:"; \
+	        printf '%s\n' "  remove it with: tr '\\n' '\\0' < build/release/install_manifest.txt | sudo xargs -0 rm -fv"; \
+	    fi; \
 	    exit 0; \
 	fi; \
-	found=; SUDO=; \
-	while IFS= read -r f; do \
-	    { [ -e "$$f" ] || [ -L "$$f" ]; } || continue; \
-	    found=y; \
-	    if [ "$$(id -u)" -ne 0 ] && [ ! -w "$$(dirname "$$f")" ]; then SUDO=sudo; fi; \
-	done < $$m; \
-	if [ -z "$$found" ]; then echo "Nothing to remove -- none of the files in $$m is installed."; exit 0; fi; \
+	SUDO=$$(awk '/^END_OF_FILES$$/ { exit } on { print } /<<.END_OF_FILES./ { on = 1 }' "$$u" | \
+	    while IFS= read -r f; do \
+	        f="$(BV_PREFIX)/$$f"; \
+	        { [ -e "$$f" ] || [ -L "$$f" ]; } || continue; \
+	        if [ "$$(id -u)" -ne 0 ] && [ ! -w "$$(dirname "$$f")" ]; then echo sudo; break; fi; \
+	    done); \
 	if [ -n "$$SUDO" ]; then echo "Removing the installed files needs root -- using sudo."; fi; \
-	tr '\n' '\0' < $$m | $$SUDO xargs -0 rm -fv
+	$$SUDO sh "$$u"
 
 deinstall: uninstall ## Alias for 'uninstall'
 

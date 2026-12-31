@@ -73,9 +73,11 @@ make install               # PREFIX=/usr/local by default; DESTDIR is honoured
 
 It builds Release as your user and then installs, asking for `sudo` only when
 the target directory is not writable (so `make install PREFIX=$HOME/.local`
-or a `DESTDIR` staging install runs without it). `make uninstall` removes the
-installed files again and likewise asks for `sudo` itself when needed. With plain CMake the install step is
-`sudo cmake --install build/release --prefix /usr/local`.
+or a `DESTDIR` staging install runs without it). Unless staged with
+`DESTDIR`, it also installs `share/blitzview/uninstall.sh`, which removes the
+installed files again without a checkout; `make uninstall` runs it and
+likewise asks for `sudo` itself when needed. With plain CMake the install
+step is `sudo cmake --install build/release --prefix /usr/local`.
 
 See the `Makefile` for the other targets — `make build` for a Debug build in
 `build/debug`, and `make linux-portable` / `make windows-portable` /
