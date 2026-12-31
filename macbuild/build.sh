@@ -24,11 +24,11 @@ mkdir -p "$BUILD_DIR"
 "$PROJECT/macbuild/fetch-ffmpeg-headers.sh" "$FFMPEG_INCLUDE_DIR"
 
 # ---------------------------------------------------------------------------
-# lexiftool C API -- the metadata library, linked statically. Same pinned
-# release as the Linux/Windows builds (docker/lexiftool.env), fetched by the
+# lexiftool C API -- the metadata library, linked statically. Same release
+# choice as the Linux/Windows builds (docker/lexiftool.env), fetched by the
 # same script; the macOS zip's lib/liblexiftool.a is already a universal
 # (x86_64 + arm64) archive, so it links straight into the universal2 app.
-# Idempotent: a no-op when the pinned release is already unpacked there.
+# Downloads only when the resolved release differs from what is unpacked there.
 # ---------------------------------------------------------------------------
 sh "$PROJECT/docker/fetch-lexiftool.sh" macos "$LEXIFTOOL_ROOT"
 

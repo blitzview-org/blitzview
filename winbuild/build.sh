@@ -17,7 +17,7 @@ QT_PREFIX_WIN="/opt/qt/$QT_VERSION/mingw_64"
 QT_PREFIX_HOST="/opt/qt/$QT_VERSION/gcc_64"
 
 # The lexiftool C API, fetched on the host by docker/fetch-lexiftool.sh
-# (Makefile target lexiftool-windows) from the release pinned in
+# (Makefile target lexiftool-windows) from the release selected in
 # docker/lexiftool.env. Linked statically: lib/liblexiftool.a is the MinGW
 # archive, and cmake/LexiftoolTarget.cmake adds the LEXIFTOOL_STATIC define
 # its header needs. The zip's lexiftool.dll / lexiftool.lib are for MSVC

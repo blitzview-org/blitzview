@@ -21,7 +21,7 @@ BUILD_TYPE=${BUILD_TYPE:-Release}
 QT_PREFIX="/opt/qt/$QT_VERSION/gcc_64"
 
 # The lexiftool C API, fetched on the host by docker/fetch-lexiftool.sh
-# (Makefile target lexiftool-linux) from the release pinned in
+# (Makefile target lexiftool-linux) from the release selected in
 # docker/lexiftool.env. Linked statically (lib/liblexiftool.a, built against
 # glibc 2.28 like everything else here), so nothing of it lands in app/lib.
 LEXIFTOOL_ROOT=${LEXIFTOOL_ROOT:-$PROJECT/downloads/lexiftool-capi-linux}

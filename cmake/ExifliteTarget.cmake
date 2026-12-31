@@ -44,7 +44,7 @@
 #
 # The portable builds (winbuild/, linuxbuild/, macbuild/) take path 1: the
 # Makefile (or macbuild/build.sh) runs docker/fetch-exiflite.sh, which
-# downloads the release pinned in docker/exiflite.env, flattens the zip's
+# downloads the release selected in docker/exiflite.env, flattens the zip's
 # top-level folder into downloads/exiflite-<platform>/ and the build scripts
 # pass that directory as EXIFLITE_ROOT.
 

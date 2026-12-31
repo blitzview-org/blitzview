@@ -10,24 +10,29 @@
 #
 # Usage: fetch-lexiftool.sh <linux|macos|windows> <dest-dir>
 #
-#   Pins come from docker/lexiftool.env (LEXIFTOOL_REPO, LEXIFTOOL_RELEASE,
-#   LEXIFTOOL_SHA256_<PLATFORM>).
+#   The release comes from docker/lexiftool.env (LEXIFTOOL_REPO,
+#   LEXIFTOOL_RELEASE, default `latest` = the newest regular GitHub release);
+#   both can be overridden from the environment.
 #
-#   Idempotent: when <dest-dir> already holds an unpacked zip of the pinned
-#   release, nothing is downloaded, so rebuilds stay offline. Set
-#   LEXIFTOOL_REFRESH=1 to fetch again anyway -- that is how a rolling
-#   pre-release (latest-dev) is advanced locally; CI starts from a clean
-#   checkout and therefore always picks up the newest asset.
+#   Freshness: a version tag (vX.Y.Z) already unpacked in <dest-dir> is
+#   reused without any network access. For `latest` (or a rolling
+#   pre-release such as latest-dev) the GitHub release API is asked which
+#   asset that currently is -- one small request -- and the zip is downloaded
+#   only when it differs from what <dest-dir> holds. When the API cannot be
+#   reached, the existing copy is kept with a message, so offline rebuilds
+#   still work. LEXIFTOOL_REFRESH=1 downloads again unconditionally.
 #
-#   GH_TOKEN or GITHUB_TOKEN, if set, authenticates the GitHub API call that
-#   resolves a pre-release's asset name. Unauthenticated calls are limited to
-#   60 per hour per IP, which shared CI runners can exhaust.
+#   GH_TOKEN or GITHUB_TOKEN, if set, authenticates the GitHub API call.
+#   Unauthenticated calls are limited to 60 per hour per IP, which shared CI
+#   runners can exhaust.
 #
 # The zips hold one top-level folder named like the zip (without .zip); its
 # contents are moved to <dest-dir>, i.e. <dest-dir>/include/lexiftool.h,
 # <dest-dir>/lib/liblexiftool.a, plus LICENSE, LICENSE-THIRD-PARTY and
 # licenses/, which the deploy scripts ship. A .release stamp records what is
-# there.
+# there: the requested release, the asset name (the deploy scripts take the
+# version shown in licenses/README.txt from it), its sha256 and the resolved
+# tag.
 set -eu
 
 PLATFORM=${1:?"usage: fetch-lexiftool.sh <linux|macos|windows> <dest-dir>"}
@@ -44,17 +49,6 @@ case "$PLATFORM" in
 esac
 
 STAMP="$DEST/.release"
-
-# ---------------------------------------------------------------------------
-# Already there? The stamp's first line is the release the directory was
-# unpacked from; a changed pin in lexiftool.env therefore triggers a refetch.
-# ---------------------------------------------------------------------------
-if [ -z "${LEXIFTOOL_REFRESH:-}" ] \
-   && [ -f "$DEST/include/lexiftool.h" ] && [ -f "$DEST/lib/liblexiftool.a" ] \
-   && [ -f "$STAMP" ] && [ "$(sed -n 1p "$STAMP")" = "$LEXIFTOOL_RELEASE" ]; then
-    echo "lexiftool C API already at $DEST ($(sed -n 2p "$STAMP")); LEXIFTOOL_REFRESH=1 to refetch"
-    exit 0
-fi
 
 # ---------------------------------------------------------------------------
 # Tools. sha256sum is coreutils (Linux); macOS has shasum instead. unzip is
@@ -80,42 +74,87 @@ curl_gh() {
 }
 
 # ---------------------------------------------------------------------------
-# Resolve the asset. A version tag names its asset deterministically
-# (lexiftool's package.sh: the bare tag on an exact release); anything else
-# is a rolling pre-release whose asset name carries a git-describe identity,
-# so the release API is asked which lexiftool-capi-<platform>-*.zip it holds.
-# The API also reports the asset's sha256 digest, used below when no hash is
-# pinned.
+# Resolve the release through the GitHub API: `latest` is GitHub's "Latest"
+# release (newest non-prerelease, non-draft), anything else a tag. The asset
+# is found by pattern in the release's asset list rather than by constructing
+# its name (version tags carry bare names, lexiftool-capi-linux-v13.69.1.zip;
+# pre-releases a git-describe identity, ...-v13.64.0-1-g9007092.zip). The
+# API also reports the asset's sha256 digest, which the download is checked
+# against. Sets TAG, ASSET, URL, API_DIGEST; returns 1 when the API cannot be
+# queried (offline, rate limit, unknown tag).
 # ---------------------------------------------------------------------------
-API_DIGEST=
-case "$LEXIFTOOL_RELEASE" in
-    v[0-9]*)
-        ASSET="lexiftool-capi-$PLATFORM-$LEXIFTOOL_RELEASE.zip"
-        URL="https://github.com/$LEXIFTOOL_REPO/releases/download/$LEXIFTOOL_RELEASE/$ASSET"
-        ;;
-    *)
-        echo "--- resolving lexiftool-capi-$PLATFORM asset of $LEXIFTOOL_REPO release '$LEXIFTOOL_RELEASE':"
-        JSON=$(curl_gh -H "Accept: application/vnd.github+json" \
-                "https://api.github.com/repos/$LEXIFTOOL_REPO/releases/tags/$LEXIFTOOL_RELEASE")
-        # One asset object per line, then the line that names our zip. The
-        # nested uploader object has no "name"/"digest"/"browser_download_url"
-        # keys, so a plain sed over the asset's line finds the right ones.
-        ASSET_LINE=$(printf '%s' "$JSON" | tr -d '\n' | awk '{ gsub(/},[ \t]*{/, "}\n{"); print }' \
-                     | grep "\"name\": *\"lexiftool-capi-$PLATFORM-[^\"]*\.zip\"" | head -n 1 || true)
-        [ -n "$ASSET_LINE" ] || {
-            echo "fetch-lexiftool.sh: release '$LEXIFTOOL_RELEASE' of $LEXIFTOOL_REPO has no lexiftool-capi-$PLATFORM-*.zip asset" >&2
+resolve() {
+    case "$LEXIFTOOL_RELEASE" in
+        latest) API="https://api.github.com/repos/$LEXIFTOOL_REPO/releases/latest" ;;
+        *)      API="https://api.github.com/repos/$LEXIFTOOL_REPO/releases/tags/$LEXIFTOOL_RELEASE" ;;
+    esac
+    JSON=$(curl_gh --connect-timeout 10 --max-time 60 \
+                   -H "Accept: application/vnd.github+json" "$API") || return 1
+    TAG=$(printf '%s\n' "$JSON" | sed -n 's/^ *"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)
+    # One asset object per line, then the line that names our zip. The
+    # nested uploader object has no "name"/"digest"/"browser_download_url"
+    # keys, so a plain sed over the asset's line finds the right ones.
+    ASSET_LINE=$(printf '%s' "$JSON" | tr -d '\n' | awk '{ gsub(/},[ \t]*{/, "}\n{"); print }' \
+                 | grep "\"name\": *\"lexiftool-capi-$PLATFORM-[^\"]*\.zip\"" | head -n 1 || true)
+    [ -n "$ASSET_LINE" ] || {
+        echo "fetch-lexiftool.sh: release '$LEXIFTOOL_RELEASE' ($TAG) of $LEXIFTOOL_REPO has no lexiftool-capi-$PLATFORM-*.zip asset" >&2
+        exit 1
+    }
+    ASSET=$(printf '%s' "$ASSET_LINE" | sed -n 's/.*"name": *"\(lexiftool-capi-[^"]*\.zip\)".*/\1/p')
+    URL=$(printf '%s' "$ASSET_LINE" | sed -n 's/.*"browser_download_url": *"\([^"]*\)".*/\1/p')
+    API_DIGEST=$(printf '%s' "$ASSET_LINE" | sed -n 's/.*"digest": *"sha256:\([0-9a-f]*\)".*/\1/p')
+    [ -n "$ASSET" ] && [ -n "$URL" ] && [ -n "$TAG" ] || {
+        echo "fetch-lexiftool.sh: could not parse the release/asset entry:" >&2
+        printf '%s\n' "$ASSET_LINE" >&2
+        exit 1
+    }
+    echo "--- lexiftool release '$LEXIFTOOL_RELEASE' of $LEXIFTOOL_REPO is $TAG: $ASSET"
+}
+
+# ---------------------------------------------------------------------------
+# Already there? The stamp records the requested release (line 1), the asset
+# (2) and its sha256 (3). A version tag requested again is reused offline;
+# otherwise the API decides, and an unchanged asset is kept (only the stamp
+# is rewritten when merely the requested name changed, e.g. v0.0.1 -> latest).
+# ---------------------------------------------------------------------------
+RESOLVED=
+if [ -z "${LEXIFTOOL_REFRESH:-}" ] \
+   && [ -f "$DEST/include/lexiftool.h" ] && [ -f "$DEST/lib/liblexiftool.a" ] && [ -f "$STAMP" ]; then
+    HAVE_RELEASE=$(sed -n 1p "$STAMP")
+    HAVE_ASSET=$(sed -n 2p "$STAMP")
+    HAVE_SHA256=$(sed -n 3p "$STAMP")
+    if [ "$HAVE_RELEASE" = "$LEXIFTOOL_RELEASE" ]; then
+        case "$LEXIFTOOL_RELEASE" in
+            v[0-9]*)
+                echo "lexiftool C API already at $DEST ($HAVE_ASSET); LEXIFTOOL_REFRESH=1 to refetch"
+                exit 0
+                ;;
+        esac
+        if ! resolve; then
+            echo "lexiftool C API: cannot query the GitHub release API -- keeping $HAVE_ASSET at $DEST (offline?)"
+            exit 0
+        fi
+    else
+        resolve || {
+            echo "fetch-lexiftool.sh: cannot query release '$LEXIFTOOL_RELEASE' of $LEXIFTOOL_REPO through the GitHub API" >&2
             exit 1
         }
-        ASSET=$(printf '%s' "$ASSET_LINE" | sed -n 's/.*"name": *"\(lexiftool-capi-[^"]*\.zip\)".*/\1/p')
-        URL=$(printf '%s' "$ASSET_LINE" | sed -n 's/.*"browser_download_url": *"\([^"]*\)".*/\1/p')
-        API_DIGEST=$(printf '%s' "$ASSET_LINE" | sed -n 's/.*"digest": *"sha256:\([0-9a-f]*\)".*/\1/p')
-        [ -n "$ASSET" ] && [ -n "$URL" ] || {
-            echo "fetch-lexiftool.sh: could not parse the asset entry:" >&2
-            printf '%s\n' "$ASSET_LINE" >&2
-            exit 1
-        }
-        ;;
-esac
+    fi
+    RESOLVED=1
+    if [ "$ASSET" = "$HAVE_ASSET" ] && { [ -z "$API_DIGEST" ] || [ "$API_DIGEST" = "$HAVE_SHA256" ]; }; then
+        printf '%s\n%s\n%s\n%s\n' "$LEXIFTOOL_RELEASE" "$HAVE_ASSET" "$HAVE_SHA256" "$TAG" > "$STAMP"
+        echo "lexiftool C API at $DEST is up to date ($HAVE_ASSET); LEXIFTOOL_REFRESH=1 to refetch"
+        exit 0
+    fi
+    echo "lexiftool C API at $DEST holds $HAVE_ASSET -- updating"
+fi
+
+if [ -z "$RESOLVED" ]; then
+    resolve || {
+        echo "fetch-lexiftool.sh: cannot query release '$LEXIFTOOL_RELEASE' of $LEXIFTOOL_REPO through the GitHub API" >&2
+        exit 1
+    }
+fi
 
 # ---------------------------------------------------------------------------
 # Download + verify.
@@ -130,8 +169,8 @@ ACTUAL=$(sha256_of "$TMP/$ASSET")
 if [ -n "$PINNED_SHA256" ]; then
     [ "$ACTUAL" = "$PINNED_SHA256" ] || {
         echo "fetch-lexiftool.sh: sha256 mismatch for $ASSET" >&2
-        echo "  pinned (lexiftool.env): $PINNED_SHA256" >&2
-        echo "  actual:                 $ACTUAL" >&2
+        echo "  pinned (LEXIFTOOL_SHA256_*): $PINNED_SHA256" >&2
+        echo "  actual:                      $ACTUAL" >&2
         exit 1
     }
     echo "sha256 OK (pinned): $ACTUAL"
@@ -170,7 +209,7 @@ FOLDER=$(ls "$TMP/x")
 rm -rf "$DEST"
 mkdir -p "$(dirname "$DEST")"
 mv "$TMP/x/$FOLDER" "$DEST"
-printf '%s\n%s\n%s\n' "$LEXIFTOOL_RELEASE" "$ASSET" "$ACTUAL" > "$STAMP"
+printf '%s\n%s\n%s\n%s\n' "$LEXIFTOOL_RELEASE" "$ASSET" "$ACTUAL" "$TAG" > "$STAMP"
 
-echo "lexiftool C API at $DEST ($ASSET):"
+echo "lexiftool C API $TAG at $DEST ($ASSET):"
 ls "$DEST" "$DEST/lib"

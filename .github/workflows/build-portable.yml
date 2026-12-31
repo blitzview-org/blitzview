@@ -24,16 +24,17 @@ name: Build portable apps
 # their release globs expect.
 #
 # The lexiftool C API and exiflite (metadata, both linked statically) are NOT
-# part of the builder image: the Makefile's platform targets fetch the release
-# zips pinned in docker/lexiftool.env and docker/exiflite.env on the runner
-# itself (docker/fetch-lexiftool.sh, docker/fetch-exiflite.sh), so no job
-# below has an explicit step for them. Deliberately not cached with
-# actions/cache either -- while a pin is the rolling latest-dev
-# pre-release (lexiftool), the asset changes under an unchanged key, and a
-# cached copy would silently freeze an old build; the zips are 0.3-26 MB.
-# GH_TOKEN is passed so the API calls that resolve the asset names (every
-# exiflite release, lexiftool's pre-release) count against the
-# authenticated rate limit, not the runner IP's shared 60/hour.
+# part of the builder image: the Makefile's platform targets fetch them on
+# the runner itself (docker/fetch-lexiftool.sh, docker/fetch-exiflite.sh), so
+# no job below has an explicit step for them. Both default to the newest
+# regular GitHub release (docker/lexiftool.env, docker/exiflite.env:
+# RELEASE=latest), resolved anew in every run; the fetch log and the
+# package's licenses/README.txt name the version that went in. Deliberately
+# not cached with actions/cache: the .env files no longer change when a new
+# release appears, so any cache key derived from them would silently freeze
+# an old download; the zips are 0.3-26 MB. GH_TOKEN is passed so the API
+# calls that resolve the release count against the authenticated rate
+# limit, not the runner IP's shared 60/hour.
 on:
   workflow_call:
 
@@ -83,7 +84,7 @@ jobs:
       # edits to it will silently hit the cache and be ignored. The converse
       # holds for docker/lexiftool.env, docker/exiflite.env and their fetch
       # scripts: they live in docker/ but are NOT in the image and NOT in
-      # this key, so a lexiftool or exiflite bump never triggers an image
+      # this key, so a lexiftool or exiflite release never triggers an image
       # rebuild.
       - name: Compute builder image cache key
         id: key
@@ -186,8 +187,8 @@ jobs:
         if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
         run: macbuild/fetch-ffmpeg-headers.sh build/macos/ffmpeg-include
 
-      # macbuild/build.sh fetches the pinned lexiftool C API and exiflite
-      # zips itself (docker/fetch-lexiftool.sh, docker/fetch-exiflite.sh,
+      # macbuild/build.sh fetches the latest lexiftool C API and exiflite
+      # release zips itself (docker/fetch-lexiftool.sh, docker/fetch-exiflite.sh,
       # universal x86_64+arm64 static archives);
       # GH_TOKEN as in the Linux/Windows job above.
       - name: Build portable package

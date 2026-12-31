@@ -10,26 +10,32 @@
 #
 # Usage: fetch-exiflite.sh <linux|macos|windows> <dest-dir>
 #
-#   Pins come from docker/exiflite.env (EXIFLITE_REPO, EXIFLITE_RELEASE,
-#   EXIFLITE_SHA256_<PLATFORM>).
+#   The release comes from docker/exiflite.env (EXIFLITE_REPO,
+#   EXIFLITE_RELEASE, default `latest` = the newest regular GitHub release);
+#   both can be overridden from the environment.
 #
-#   Idempotent: when <dest-dir> already holds an unpacked zip of the pinned
-#   release, nothing is downloaded, so rebuilds stay offline. Set
-#   EXIFLITE_REFRESH=1 to fetch again anyway -- that is how a rolling
-#   pre-release (latest-dev) is advanced locally; CI starts from a clean
-#   checkout and therefore always picks up the newest asset.
+#   Freshness: a version tag (vX.Y.Z) already unpacked in <dest-dir> is
+#   reused without any network access. For `latest` (or a rolling
+#   pre-release such as latest-dev) the GitHub release API is asked which
+#   asset that currently is -- one small request -- and the zip is downloaded
+#   only when it differs from what <dest-dir> holds. When the API cannot be
+#   reached, the existing copy is kept with a message, so offline rebuilds
+#   still work. EXIFLITE_REFRESH=1 downloads again unconditionally.
 #
-#   GH_TOKEN or GITHUB_TOKEN, if set, authenticates the GitHub API call that
-#   resolves the release's asset name. Unauthenticated calls are limited to
-#   60 per hour per IP, which shared CI runners can exhaust.
+#   GH_TOKEN or GITHUB_TOKEN, if set, authenticates the GitHub API call.
+#   Unauthenticated calls are limited to 60 per hour per IP, which shared CI
+#   runners can exhaust.
 #
 # The zips hold one top-level folder named like the zip (without .zip); its
 # contents are moved to <dest-dir>, i.e. <dest-dir>/include/exiflite.h,
 # <dest-dir>/lib/libexiflite.a, plus LICENSE and LICENSE-THIRD-PARTY (the
-# zlib notice), which the deploy scripts ship. A .release stamp records what is there.
+# zlib notice), which the deploy scripts ship. A .release stamp records what
+# is there: the requested release, the asset name (the deploy scripts take the
+# version shown in licenses/README.txt from it), its sha256 and the resolved
+# tag.
 #
-# A sibling of fetch-lexiftool.sh (same pin scheme, same release layout);
-# kept separate so each dependency's pins and checks stay readable.
+# A sibling of fetch-lexiftool.sh (same release scheme, same layout); kept
+# separate so each dependency's checks stay readable.
 set -eu
 
 PLATFORM=${1:?"usage: fetch-exiflite.sh <linux|macos|windows> <dest-dir>"}
@@ -46,17 +52,6 @@ case "$PLATFORM" in
 esac
 
 STAMP="$DEST/.release"
-
-# ---------------------------------------------------------------------------
-# Already there? The stamp's first line is the release the directory was
-# unpacked from; a changed pin in exiflite.env therefore triggers a refetch.
-# ---------------------------------------------------------------------------
-if [ -z "${EXIFLITE_REFRESH:-}" ] \
-   && [ -f "$DEST/include/exiflite.h" ] && [ -f "$DEST/lib/libexiflite.a" ] \
-   && [ -f "$STAMP" ] && [ "$(sed -n 1p "$STAMP")" = "$EXIFLITE_RELEASE" ]; then
-    echo "exiflite already at $DEST ($(sed -n 2p "$STAMP")); EXIFLITE_REFRESH=1 to refetch"
-    exit 0
-fi
 
 # ---------------------------------------------------------------------------
 # Tools. sha256sum is coreutils (Linux); macOS has shasum instead. unzip is
@@ -82,44 +77,88 @@ curl_gh() {
 }
 
 # ---------------------------------------------------------------------------
-# Resolve the asset. exiflite names every release asset after its
-# git-describe identity -- a rolling pre-release (exiflite-linux-v0.0.0-2-
-# ga41f659.zip) and a version tag alike (v0.0.1 carries
-# exiflite-linux-v0.0.1-0-g789d703.zip, not exiflite-linux-v0.0.1.zip as
-# lexiftool's tags would) -- so the release API is asked which
-# exiflite-<platform>-*.zip the release holds. The API also reports the
-# asset's sha256 digest, used below when no hash is pinned; a version tag
-# must have its hash pinned (exiflite.env).
+# Resolve the release through the GitHub API: `latest` is GitHub's "Latest"
+# release (newest non-prerelease, non-draft), anything else a tag. The asset
+# is found by pattern in the release's asset list rather than by constructing
+# its name: exiflite names every asset after its git-describe identity, a
+# version tag included (v0.0.1 holds exiflite-linux-v0.0.1-0-g789d703.zip,
+# not exiflite-linux-v0.0.1.zip as lexiftool's tags would). The
+# API also reports the asset's sha256 digest, which the download is checked
+# against. Sets TAG, ASSET, URL, API_DIGEST; returns 1 when the API cannot be
+# queried (offline, rate limit, unknown tag).
 # ---------------------------------------------------------------------------
-API_DIGEST=
-case "$EXIFLITE_RELEASE" in
-    v[0-9]*)
-        [ -n "$PINNED_SHA256" ] || {
-            echo "fetch-exiflite.sh: EXIFLITE_RELEASE=$EXIFLITE_RELEASE is a version tag but no EXIFLITE_SHA256_* is pinned for $PLATFORM (docker/exiflite.env)" >&2
+resolve() {
+    case "$EXIFLITE_RELEASE" in
+        latest) API="https://api.github.com/repos/$EXIFLITE_REPO/releases/latest" ;;
+        *)      API="https://api.github.com/repos/$EXIFLITE_REPO/releases/tags/$EXIFLITE_RELEASE" ;;
+    esac
+    JSON=$(curl_gh --connect-timeout 10 --max-time 60 \
+                   -H "Accept: application/vnd.github+json" "$API") || return 1
+    TAG=$(printf '%s\n' "$JSON" | sed -n 's/^ *"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)
+    # One asset object per line, then the line that names our zip. The
+    # nested uploader object has no "name"/"digest"/"browser_download_url"
+    # keys, so a plain sed over the asset's line finds the right ones.
+    ASSET_LINE=$(printf '%s' "$JSON" | tr -d '\n' | awk '{ gsub(/},[ \t]*{/, "}\n{"); print }' \
+                 | grep "\"name\": *\"exiflite-$PLATFORM-[^\"]*\.zip\"" | head -n 1 || true)
+    [ -n "$ASSET_LINE" ] || {
+        echo "fetch-exiflite.sh: release '$EXIFLITE_RELEASE' ($TAG) of $EXIFLITE_REPO has no exiflite-$PLATFORM-*.zip asset" >&2
+        exit 1
+    }
+    ASSET=$(printf '%s' "$ASSET_LINE" | sed -n 's/.*"name": *"\(exiflite-[^"]*\.zip\)".*/\1/p')
+    URL=$(printf '%s' "$ASSET_LINE" | sed -n 's/.*"browser_download_url": *"\([^"]*\)".*/\1/p')
+    API_DIGEST=$(printf '%s' "$ASSET_LINE" | sed -n 's/.*"digest": *"sha256:\([0-9a-f]*\)".*/\1/p')
+    [ -n "$ASSET" ] && [ -n "$URL" ] && [ -n "$TAG" ] || {
+        echo "fetch-exiflite.sh: could not parse the release/asset entry:" >&2
+        printf '%s\n' "$ASSET_LINE" >&2
+        exit 1
+    }
+    echo "--- exiflite release '$EXIFLITE_RELEASE' of $EXIFLITE_REPO is $TAG: $ASSET"
+}
+
+# ---------------------------------------------------------------------------
+# Already there? The stamp records the requested release (line 1), the asset
+# (2) and its sha256 (3). A version tag requested again is reused offline;
+# otherwise the API decides, and an unchanged asset is kept (only the stamp
+# is rewritten when merely the requested name changed, e.g. v0.0.1 -> latest).
+# ---------------------------------------------------------------------------
+RESOLVED=
+if [ -z "${EXIFLITE_REFRESH:-}" ] \
+   && [ -f "$DEST/include/exiflite.h" ] && [ -f "$DEST/lib/libexiflite.a" ] && [ -f "$STAMP" ]; then
+    HAVE_RELEASE=$(sed -n 1p "$STAMP")
+    HAVE_ASSET=$(sed -n 2p "$STAMP")
+    HAVE_SHA256=$(sed -n 3p "$STAMP")
+    if [ "$HAVE_RELEASE" = "$EXIFLITE_RELEASE" ]; then
+        case "$EXIFLITE_RELEASE" in
+            v[0-9]*)
+                echo "exiflite already at $DEST ($HAVE_ASSET); EXIFLITE_REFRESH=1 to refetch"
+                exit 0
+                ;;
+        esac
+        if ! resolve; then
+            echo "exiflite: cannot query the GitHub release API -- keeping $HAVE_ASSET at $DEST (offline?)"
+            exit 0
+        fi
+    else
+        resolve || {
+            echo "fetch-exiflite.sh: cannot query release '$EXIFLITE_RELEASE' of $EXIFLITE_REPO through the GitHub API" >&2
             exit 1
         }
-        ;;
-esac
-echo "--- resolving exiflite-$PLATFORM asset of $EXIFLITE_REPO release '$EXIFLITE_RELEASE':"
-JSON=$(curl_gh -H "Accept: application/vnd.github+json" \
-        "https://api.github.com/repos/$EXIFLITE_REPO/releases/tags/$EXIFLITE_RELEASE")
-# One asset object per line, then the line that names our zip. The
-# nested uploader object has no "name"/"digest"/"browser_download_url"
-# keys, so a plain sed over the asset's line finds the right ones.
-ASSET_LINE=$(printf '%s' "$JSON" | tr -d '\n' | awk '{ gsub(/},[ \t]*{/, "}\n{"); print }' \
-             | grep "\"name\": *\"exiflite-$PLATFORM-[^\"]*\.zip\"" | head -n 1 || true)
-[ -n "$ASSET_LINE" ] || {
-    echo "fetch-exiflite.sh: release '$EXIFLITE_RELEASE' of $EXIFLITE_REPO has no exiflite-$PLATFORM-*.zip asset" >&2
-    exit 1
-}
-ASSET=$(printf '%s' "$ASSET_LINE" | sed -n 's/.*"name": *"\(exiflite-[^"]*\.zip\)".*/\1/p')
-URL=$(printf '%s' "$ASSET_LINE" | sed -n 's/.*"browser_download_url": *"\([^"]*\)".*/\1/p')
-API_DIGEST=$(printf '%s' "$ASSET_LINE" | sed -n 's/.*"digest": *"sha256:\([0-9a-f]*\)".*/\1/p')
-[ -n "$ASSET" ] && [ -n "$URL" ] || {
-    echo "fetch-exiflite.sh: could not parse the asset entry:" >&2
-    printf '%s\n' "$ASSET_LINE" >&2
-    exit 1
-}
+    fi
+    RESOLVED=1
+    if [ "$ASSET" = "$HAVE_ASSET" ] && { [ -z "$API_DIGEST" ] || [ "$API_DIGEST" = "$HAVE_SHA256" ]; }; then
+        printf '%s\n%s\n%s\n%s\n' "$EXIFLITE_RELEASE" "$HAVE_ASSET" "$HAVE_SHA256" "$TAG" > "$STAMP"
+        echo "exiflite at $DEST is up to date ($HAVE_ASSET); EXIFLITE_REFRESH=1 to refetch"
+        exit 0
+    fi
+    echo "exiflite at $DEST holds $HAVE_ASSET -- updating"
+fi
+
+if [ -z "$RESOLVED" ]; then
+    resolve || {
+        echo "fetch-exiflite.sh: cannot query release '$EXIFLITE_RELEASE' of $EXIFLITE_REPO through the GitHub API" >&2
+        exit 1
+    }
+fi
 
 # ---------------------------------------------------------------------------
 # Download + verify.
@@ -134,8 +173,8 @@ ACTUAL=$(sha256_of "$TMP/$ASSET")
 if [ -n "$PINNED_SHA256" ]; then
     [ "$ACTUAL" = "$PINNED_SHA256" ] || {
         echo "fetch-exiflite.sh: sha256 mismatch for $ASSET" >&2
-        echo "  pinned (exiflite.env): $PINNED_SHA256" >&2
-        echo "  actual:                 $ACTUAL" >&2
+        echo "  pinned (EXIFLITE_SHA256_*): $PINNED_SHA256" >&2
+        echo "  actual:                      $ACTUAL" >&2
         exit 1
     }
     echo "sha256 OK (pinned): $ACTUAL"
@@ -175,7 +214,7 @@ FOLDER=$(ls "$TMP/x")
 rm -rf "$DEST"
 mkdir -p "$(dirname "$DEST")"
 mv "$TMP/x/$FOLDER" "$DEST"
-printf '%s\n%s\n%s\n' "$EXIFLITE_RELEASE" "$ASSET" "$ACTUAL" > "$STAMP"
+printf '%s\n%s\n%s\n%s\n' "$EXIFLITE_RELEASE" "$ASSET" "$ACTUAL" "$TAG" > "$STAMP"
 
-echo "exiflite at $DEST ($ASSET):"
+echo "exiflite $TAG at $DEST ($ASSET):"
 ls "$DEST" "$DEST/lib"

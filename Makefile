@@ -43,7 +43,7 @@ DEV_DIR    := build/$(shell echo $(BUILD_TYPE) | tr A-Z a-z)
 # `make lexiftool-linux` fetches. An unpacked release zip or a local embedded
 # build can be forced with
 #   make build LEXIFTOOL_ROOT=/path/to/lexiftool-capi/embedded
-# The portable targets below always link the pinned static zip. The value is
+# The portable targets below always link the fetched static release zip. The value is
 # always passed explicitly (empty = pkg-config), so a path cached by an earlier
 # configure (e.g. a local build that has since been removed) cannot linger.
 LEXIFTOOL_ROOT ?= $(if $(shell pkg-config --exists lexiftool 2>/dev/null && echo y),,$(if $(wildcard $(LEXIFTOOL_DOWNLOADS)/lexiftool-capi-linux/lib/liblexiftool.a),$(CURDIR)/$(LEXIFTOOL_DOWNLOADS)/lexiftool-capi-linux))
@@ -157,22 +157,24 @@ build-image-force: ## Rebuild the builder image unconditionally (after changing 
 # ---------------------------------------------------------------------------
 # lexiftool C API — the metadata library, linked statically on every
 # platform (cmake/LexiftoolTarget.cmake). The portable builds take it from
-# the release zip pinned in docker/lexiftool.env, fetched on the HOST by
-# docker/fetch-lexiftool.sh into downloads/ (gitignored, survives *-clean,
-# so a clean rebuild stays offline) and handed to the container / the macOS
-# build as LEXIFTOOL_ROOT. The fetch is a no-op while the pinned release is
-# already there; LEXIFTOOL_REFRESH=1 forces a new download (that is how a
-# rolling pre-release pin such as latest-dev is advanced locally).
+# a release zip -- by default the newest regular release (docker/lexiftool.env,
+# LEXIFTOOL_RELEASE=latest) -- fetched on the HOST by docker/fetch-lexiftool.sh
+# into downloads/ (gitignored, survives *-clean) and handed to the container /
+# the macOS build as LEXIFTOOL_ROOT. The fetch asks the GitHub API which
+# release is current and downloads only when that differs from what
+# downloads/ holds; offline, the existing copy is kept. Force a release with
+# e.g. `make lexiftool-linux LEXIFTOOL_RELEASE=v13.68.1` (or latest-dev);
+# LEXIFTOOL_REFRESH=1 forces a new download.
 # ---------------------------------------------------------------------------
 LEXIFTOOL_DOWNLOADS := downloads
 
-lexiftool-linux: ## Fetch the pinned lexiftool C API zip for the Linux portable build
+lexiftool-linux: ## Fetch the latest lexiftool C API release zip for the Linux portable build
 	@sh docker/fetch-lexiftool.sh linux $(LEXIFTOOL_DOWNLOADS)/lexiftool-capi-linux
 
-lexiftool-windows: ## Fetch the pinned lexiftool C API zip for the Windows portable build
+lexiftool-windows: ## Fetch the latest lexiftool C API release zip for the Windows portable build
 	@sh docker/fetch-lexiftool.sh windows $(LEXIFTOOL_DOWNLOADS)/lexiftool-capi-windows
 
-lexiftool-macos: ## Fetch the pinned lexiftool C API zip for the macOS portable build
+lexiftool-macos: ## Fetch the latest lexiftool C API release zip for the macOS portable build
 	@sh docker/fetch-lexiftool.sh macos $(LEXIFTOOL_DOWNLOADS)/lexiftool-capi-macos
 
 lexiftool-clean: ## Remove the fetched lexiftool C API zips (downloads/lexiftool-capi-*)
@@ -180,20 +182,21 @@ lexiftool-clean: ## Remove the fetched lexiftool C API zips (downloads/lexiftool
 
 # ---------------------------------------------------------------------------
 # exiflite — the fast metadata reader, linked statically on every platform
-# (cmake/ExifliteTarget.cmake). Exactly like lexiftool above: the release zip
-# pinned in docker/exiflite.env, fetched on the HOST by docker/fetch-exiflite.sh
-# into downloads/exiflite-<platform>/ and handed to the builds as
-# EXIFLITE_ROOT; EXIFLITE_REFRESH=1 forces a new download.
+# (cmake/ExifliteTarget.cmake). Exactly like lexiftool above: the newest
+# regular release by default (docker/exiflite.env, EXIFLITE_RELEASE=latest),
+# fetched on the HOST by docker/fetch-exiflite.sh into
+# downloads/exiflite-<platform>/ and handed to the builds as EXIFLITE_ROOT;
+# EXIFLITE_RELEASE=<tag> forces a release, EXIFLITE_REFRESH=1 a new download.
 # ---------------------------------------------------------------------------
 EXIFLITE_DOWNLOADS := downloads
 
-exiflite-linux: ## Fetch the pinned exiflite zip for the Linux portable build
+exiflite-linux: ## Fetch the latest exiflite release zip for the Linux portable build
 	@sh docker/fetch-exiflite.sh linux $(EXIFLITE_DOWNLOADS)/exiflite-linux
 
-exiflite-windows: ## Fetch the pinned exiflite zip for the Windows portable build
+exiflite-windows: ## Fetch the latest exiflite release zip for the Windows portable build
 	@sh docker/fetch-exiflite.sh windows $(EXIFLITE_DOWNLOADS)/exiflite-windows
 
-exiflite-macos: ## Fetch the pinned exiflite zip for the macOS portable build
+exiflite-macos: ## Fetch the latest exiflite release zip for the macOS portable build
 	@sh docker/fetch-exiflite.sh macos $(EXIFLITE_DOWNLOADS)/exiflite-macos
 
 exiflite-clean: ## Remove the fetched exiflite zips (downloads/exiflite-*)

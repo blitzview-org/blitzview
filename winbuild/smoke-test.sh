@@ -21,6 +21,14 @@ echo "--- checking bundled licenses"
 if grep -q '@[A-Z_]*@' "$PORTABLE_DIR/licenses/README.txt"; then
     echo "licenses/README.txt still contains template placeholders"; exit 1
 fi
+# lexiftool and exiflite come from whatever release was newest at build time
+# (docker/*.env), so the version the README names is the only record of
+# which one this package contains.
+for lib in lexiftool exiflite; do
+    ver=$(sed -n "s/^  $lib \(v[0-9][^ ]*\)\$/\1/p" "$PORTABLE_DIR/licenses/README.txt")
+    [ -n "$ver" ] || { echo "licenses/README.txt names no $lib version"; exit 1; }
+    echo "$lib $ver"
+done
 for f in BlitzView/GPL-3.0.txt Qt/LGPL-3.0.txt Qt/THIRD-PARTY.txt FFmpeg/LGPL-2.1.txt \
          mingw-runtime/GCC-RUNTIME-LIBRARY-EXCEPTION-3.1.txt \
          mingw-runtime/MINGW-W64-RUNTIME-COPYING.txt \

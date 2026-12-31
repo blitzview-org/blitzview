@@ -33,7 +33,7 @@
 #
 # The portable builds (winbuild/, linuxbuild/, macbuild/) take path 1: the
 # Makefile (or macbuild/build.sh) runs docker/fetch-lexiftool.sh, which
-# downloads the release pinned in docker/lexiftool.env, flattens the zip's
+# downloads the release selected in docker/lexiftool.env, flattens the zip's
 # top-level folder into downloads/lexiftool-capi-<platform>/ and the build
 # scripts pass that directory as LEXIFTOOL_ROOT.
 

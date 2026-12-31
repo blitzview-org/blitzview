@@ -61,7 +61,7 @@ make release
 This configures and builds `build/release/blitzview` against the system
 lexiftool and exiflite packages (pkg-config `lexiftool`, `exiflite`). Without
 them, run `make lexiftool-linux` / `make exiflite-linux` once — they download
-the pinned releases into `downloads/`, which the build then picks up — or
+the latest releases into `downloads/`, which the build then picks up — or
 point the build at unpacked releases:
 `make release LEXIFTOOL_ROOT=/path/to/lexiftool-capi EXIFLITE_ROOT=/path/to/exiflite`.
 Plain CMake works just as well — `build/` holds one subdirectory per build
@@ -92,9 +92,12 @@ See the `Makefile` for the other targets — `make build` for a Debug build in
 Linux/Windows targets cross-build inside a container and therefore need
 **[podman](https://podman.io/)** plus a one-time `make build-image`; the macOS
 target instead requires running natively on a Mac. The portable targets
-download the lexiftool C API and exiflite releases pinned in
-`docker/lexiftool.env` and `docker/exiflite.env` into `downloads/` on first
-use (`curl` + `unzip`); after that they build offline.
+download the newest regular lexiftool C API and exiflite releases
+(`docker/lexiftool.env`, `docker/exiflite.env`; override with e.g.
+`LEXIFTOOL_RELEASE=v13.68.1`) into `downloads/` (`curl` + `unzip`). Later
+builds only ask the GitHub API whether a newer release exists and reuse the
+download otherwise; offline they keep using it. The fetch prints the version
+used, and each package names it in `licenses/README.txt`.
 
 Runtime dependencies:
 
